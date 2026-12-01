@@ -272,7 +272,7 @@ export const InfoWidgetEditorDialog: React.FC<InfoWidgetEditorDialogProps> = ({
   const [intervalValue, setIntervalValue] = useState(5);
   const [intervalUnit, setIntervalUnit] = useState<"sec" | "min" | "hour">("min");
   const [cronExpr, setCronExpr] = useState("0 9 * * *");
-  const [runOnStartup, setRunOnStartup] = useState(false);
+  const [runOnStartup, setRunOnStartup] = useState(true);
 
   // Layout & Appearance
   const [pxW, setPxW] = useState(DEFAULT_WIDGET_PX_W);
@@ -561,7 +561,7 @@ export const InfoWidgetEditorDialog: React.FC<InfoWidgetEditorDialogProps> = ({
       setIntervalValue(5);
       setIntervalUnit("min");
       setCronExpr("0 9 * * *");
-      setRunOnStartup(false);
+      setRunOnStartup(true);
       setPxW(
         startKind === "container"
           ? DEFAULT_CONTAINER_PX_W

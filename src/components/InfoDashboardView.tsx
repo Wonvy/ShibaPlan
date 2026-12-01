@@ -1194,6 +1194,7 @@ export const InfoDashboardView: React.FC<InfoDashboardViewProps> = ({
           },
           schedule: {
             mode: "manual",
+            runOnStartup: true,
           },
           layout: {
             x: 0,

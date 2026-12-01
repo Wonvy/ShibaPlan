@@ -59,13 +59,21 @@ export interface InfoAction {
   copyText?: string;
 }
 
+export interface InfoTabItem {
+  id: string;
+  label: string;
+  badge?: string;
+  blocks: InfoBlock[];
+}
+
 export type InfoBlock =
   | { type: "metrics"; title?: string; items: InfoMetricItem[] }
   | { type: "list"; title?: string; items: InfoListItem[] }
   | { type: "kv"; title?: string; items: InfoKvItem[] }
   | { type: "table"; title?: string; columns: string[]; rows: (string | number | boolean | null)[][] }
   | { type: "markdown"; title?: string; content: string }
-  | { type: "text"; title?: string; text: string };
+  | { type: "text"; title?: string; text: string }
+  | { type: "tabs"; title?: string; defaultTab?: string; tabs: InfoTabItem[] };
 
 export interface ParsedInfoResult {
   status: InfoCardStatus;
@@ -335,7 +343,7 @@ function normalizeActions(raw: unknown): InfoAction[] {
   return out;
 }
 
-function parseBlock(raw: unknown, warnings: string[]): InfoBlock | null {
+function parseBlock(raw: unknown, warnings: string[], depth = 0): InfoBlock | null {
   if (!raw || typeof raw !== "object") return null;
   const rec = raw as Record<string, unknown>;
   const type = String(rec.type ?? rec.view ?? "").toLowerCase();
@@ -385,6 +393,70 @@ function parseBlock(raw: unknown, warnings: string[]): InfoBlock | null {
     case "text": {
       const text = String(rec.text ?? rec.content ?? "");
       return { type: "text", title, text };
+    }
+    case "tabs": {
+      if (depth >= 1) {
+        warnings.push("不支持在 tabs 块内嵌套 tabs");
+        return null;
+      }
+      const rawTabs = Array.isArray(rec.tabs)
+        ? rec.tabs
+        : Array.isArray(rec.items)
+          ? rec.items
+          : [];
+      const tabs: InfoTabItem[] = [];
+      const usedIds = new Set<string>();
+
+      rawTabs.forEach((rawTab, idx) => {
+        if (!rawTab || typeof rawTab !== "object" || Array.isArray(rawTab)) return;
+        const entry = rawTab as Record<string, unknown>;
+        const label = String(entry.label ?? entry.title ?? entry.name ?? entry.id ?? "").trim();
+        if (!label) return;
+
+        let id = String(entry.id ?? entry.key ?? (label || `tab-${idx}`)).trim() || `tab-${idx}`;
+        if (usedIds.has(id)) {
+          id = `${id}-${idx}`;
+        }
+        usedIds.add(id);
+
+        let badge: string | undefined;
+        if (typeof entry.badge === "string" && entry.badge.trim()) {
+          badge = entry.badge.trim();
+        } else if (typeof entry.count === "number" && Number.isFinite(entry.count)) {
+          badge = String(entry.count);
+        }
+
+        const childBlocks: InfoBlock[] = [];
+        if (Array.isArray(entry.blocks)) {
+          for (const child of entry.blocks) {
+            const parsedChild = parseBlock(child, warnings, depth + 1);
+            if (parsedChild) childBlocks.push(parsedChild);
+          }
+        } else if (entry.block && typeof entry.block === "object" && !Array.isArray(entry.block)) {
+          const parsedChild = parseBlock(entry.block, warnings, depth + 1);
+          if (parsedChild) childBlocks.push(parsedChild);
+        } else if (typeof entry.view === "string") {
+          const parsedChild = parseBlock({ ...entry, type: entry.view }, warnings, depth + 1);
+          if (parsedChild) childBlocks.push(parsedChild);
+        }
+
+        if (childBlocks.length > 0) {
+          tabs.push({ id, label, badge, blocks: childBlocks });
+        }
+      });
+
+      if (tabs.length === 0) {
+        warnings.push("tabs 块缺少有效 tabs");
+        return null;
+      }
+
+      const rawDefaultTab = rec.defaultTab ?? rec.activeTab;
+      const defaultTab =
+        typeof rawDefaultTab === "string" && rawDefaultTab.trim()
+          ? rawDefaultTab.trim()
+          : undefined;
+
+      return { type: "tabs", title, defaultTab, tabs };
     }
     default:
       warnings.push(`未识别的块类型: ${type || "unknown"}`);
@@ -501,6 +573,35 @@ export const INFO_DISPLAY_VIEW_OPTIONS: {
   },
 ];
 
+function expandTabsBlocks(blocks: InfoBlock[], mode: "active" | "all"): InfoBlock[] {
+  const expanded: InfoBlock[] = [];
+  for (const b of blocks) {
+    if (b.type !== "tabs") {
+      expanded.push(b);
+      continue;
+    }
+    if (mode === "active") {
+      const tab = (b.defaultTab ? b.tabs.find((t) => t.id === b.defaultTab) : undefined) ?? b.tabs[0];
+      if (!tab) continue;
+      for (const child of tab.blocks) {
+        if (child.type === "tabs") continue;
+        expanded.push({ ...child, title: child.title ?? tab.label });
+      }
+    } else {
+      for (const tab of b.tabs) {
+        for (const child of tab.blocks) {
+          if (child.type === "tabs") continue;
+          expanded.push({
+            ...child,
+            title: child.title ? `${tab.label} · ${child.title}` : tab.label,
+          });
+        }
+      }
+    }
+  }
+  return expanded;
+}
+
 function coerceBlocksToView(
   blocks: InfoBlock[],
   rawStdout: string,
@@ -511,14 +612,15 @@ function coerceBlocksToView(
   }
 
   if (displayView === "markdown") {
-    const existingMd = blocks.filter((b) => b.type === "markdown");
+    const flatBlocks = expandTabsBlocks(blocks, "all");
+    const existingMd = flatBlocks.filter((b) => b.type === "markdown");
     if (existingMd.length > 0) return existingMd;
     const trimmed = rawStdout.trim();
     if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
       return [{ type: "markdown", content: trimmed }];
     }
     const mdLines: string[] = [];
-    for (const b of blocks) {
+    for (const b of flatBlocks) {
       if (b.title) mdLines.push(`### ${b.title}`);
       if (b.type === "metrics") {
         for (const m of b.items) {
@@ -550,9 +652,11 @@ function coerceBlocksToView(
     return [{ type: "markdown", content: mdLines.join("\n\n") || trimmed }];
   }
 
+  const activeBlocks = expandTabsBlocks(blocks, "active");
+
   if (displayView === "metrics") {
     const items: InfoMetricItem[] = [];
-    for (const b of blocks) {
+    for (const b of activeBlocks) {
       if (b.type === "metrics") {
         items.push(...b.items);
       } else if (b.type === "kv") {
@@ -582,7 +686,7 @@ function coerceBlocksToView(
             trend: row.slice(2).filter(Boolean).join(" · ") || undefined,
           });
         }
-      } else {
+      } else if (b.type === "markdown" || b.type === "text") {
         const txt = b.type === "markdown" ? b.content : b.text;
         const lines = txt
           .split(/\r?\n/)
@@ -607,7 +711,7 @@ function coerceBlocksToView(
 
   if (displayView === "list") {
     const items: InfoListItem[] = [];
-    for (const b of blocks) {
+    for (const b of activeBlocks) {
       if (b.type === "list") {
         items.push(...b.items);
       } else if (b.type === "metrics") {
@@ -636,7 +740,7 @@ function coerceBlocksToView(
             subtitle: row.slice(1).map((c) => String(c ?? "")).join(" · ") || undefined,
           });
         }
-      } else {
+      } else if (b.type === "markdown" || b.type === "text") {
         const txt = b.type === "markdown" ? b.content : b.text;
         for (const line of txt.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)) {
           items.push({ title: line });
@@ -648,7 +752,7 @@ function coerceBlocksToView(
 
   if (displayView === "kv") {
     const items: InfoKvItem[] = [];
-    for (const b of blocks) {
+    for (const b of activeBlocks) {
       if (b.type === "kv") {
         items.push(...b.items);
       } else if (b.type === "metrics") {
@@ -679,7 +783,7 @@ function coerceBlocksToView(
             copyable: true,
           });
         }
-      } else {
+      } else if (b.type === "markdown" || b.type === "text") {
         const txt = b.type === "markdown" ? b.content : b.text;
         const lines = txt.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
         lines.forEach((line, idx) => {
@@ -696,10 +800,10 @@ function coerceBlocksToView(
   }
 
   // displayView === "table"
-  const existingTables = blocks.filter((b) => b.type === "table");
+  const existingTables = activeBlocks.filter((b) => b.type === "table");
   if (existingTables.length > 0) return existingTables;
 
-  for (const b of blocks) {
+  for (const b of activeBlocks) {
     if (b.type === "kv") {
       return [
         {
@@ -912,7 +1016,8 @@ export function extractPlainTextFromParsed(parsed: ParsedInfoResult): string {
   const parts: string[] = [];
   if (parsed.title) parts.push(parsed.title);
   if (parsed.subtitle) parts.push(parsed.subtitle);
-  for (const b of parsed.blocks) {
+
+  const appendBlockText = (b: InfoBlock) => {
     if (b.title) parts.push(b.title);
     switch (b.type) {
       case "metrics":
@@ -945,7 +1050,19 @@ export function extractPlainTextFromParsed(parsed: ParsedInfoResult): string {
       case "text":
         parts.push(b.text);
         break;
+      case "tabs":
+        for (const tab of b.tabs) {
+          parts.push(`[${tab.label}]`);
+          for (const child of tab.blocks) {
+            appendBlockText(child);
+          }
+        }
+        break;
     }
+  };
+
+  for (const b of parsed.blocks) {
+    appendBlockText(b);
   }
   return parts.join("\n");
 }
@@ -1039,6 +1156,61 @@ export function matchesCronDate(expr: string, date: Date): boolean {
     return doms.has(dom) || dows.has(dow);
   }
   return doms.has(dom) && dows.has(dow);
+}
+
+/**
+ * Find the most recent scheduled local occurrence at or before `now` within
+ * `maxLookbackDays`, so missed Cron triggers (app closed / PC asleep) can catch up.
+ */
+export function getLastCronOccurrence(
+  expr: string,
+  now: Date,
+  maxLookbackDays = 31
+): Date | null {
+  const parts = expr.trim().split(/\s+/).filter(Boolean);
+  if (parts.length !== 5) return null;
+  const mins = parseCronField(parts[0], 0, 59);
+  const hours = parseCronField(parts[1], 0, 23);
+  const doms = parseCronField(parts[2], 1, 31);
+  const months = parseCronField(parts[3], 1, 12);
+  const dows = parseCronField(parts[4], 0, 7, true);
+  if (!mins || !hours || !doms || !months || !dows) return null;
+
+  const minsDesc = Array.from(mins).sort((a, b) => b - a);
+  const hoursDesc = Array.from(hours).sort((a, b) => b - a);
+  const domStar = parts[2].trim() === "*";
+  const dowStar = parts[4].trim() === "*";
+
+  const nowHour = now.getHours();
+  const nowMin = now.getMinutes();
+
+  for (let dayOffset = 0; dayOffset <= maxLookbackDays; dayOffset++) {
+    const d = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate() - dayOffset
+    );
+    const month = d.getMonth() + 1;
+    if (!months.has(month)) continue;
+
+    const dom = d.getDate();
+    const dow = d.getDay();
+    const dayMatches =
+      !domStar && !dowStar
+        ? doms.has(dom) || dows.has(dow)
+        : doms.has(dom) && dows.has(dow);
+    if (!dayMatches) continue;
+
+    for (const h of hoursDesc) {
+      if (dayOffset === 0 && h > nowHour) continue;
+      for (const m of minsDesc) {
+        if (dayOffset === 0 && h === nowHour && m > nowMin) continue;
+        return new Date(d.getFullYear(), d.getMonth(), d.getDate(), h, m, 0, 0);
+      }
+    }
+  }
+
+  return null;
 }
 
 export function describeSchedule(

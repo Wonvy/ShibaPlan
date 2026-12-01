@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   AlertTriangle,
@@ -16,6 +16,7 @@ import {
   InfoBlock,
   InfoListItem,
   InfoMetricItem,
+  InfoTabItem,
   InfoTooltip,
   ParsedInfoResult,
 } from "../../lib/infoProtocol";
@@ -391,6 +392,118 @@ const ListBlockView: React.FC<{
   );
 };
 
+const TabsBlockView: React.FC<{
+  title?: string;
+  defaultTab?: string;
+  tabs: InfoTabItem[];
+  onSendItemToKanban?: (title: string, notes?: string) => void;
+  onSendItemToIdea?: (content: string) => void;
+  onNotify?: (msg: string) => void;
+  onShowTooltip?: (tooltip: InfoTooltip, el: HTMLElement) => void;
+  onHideTooltip?: () => void;
+}> = ({
+  title,
+  defaultTab,
+  tabs,
+  onSendItemToKanban,
+  onSendItemToIdea,
+  onNotify,
+  onShowTooltip,
+  onHideTooltip,
+}) => {
+  const resolveDefaultId = () =>
+    (defaultTab && tabs.some((t) => t.id === defaultTab)
+      ? defaultTab
+      : tabs[0]?.id) ?? "";
+
+  const [activeTabId, setActiveTabId] = useState<string>(resolveDefaultId);
+  const prevDefaultTabRef = useRef<string | undefined>(defaultTab);
+
+  useEffect(() => {
+    const defaultChanged = prevDefaultTabRef.current !== defaultTab;
+    prevDefaultTabRef.current = defaultTab;
+
+    if (defaultChanged && defaultTab && tabs.some((t) => t.id === defaultTab)) {
+      setActiveTabId(defaultTab);
+      return;
+    }
+
+    if (!tabs.some((t) => t.id === activeTabId)) {
+      const nextId =
+        (defaultTab && tabs.some((t) => t.id === defaultTab)
+          ? defaultTab
+          : tabs[0]?.id) ?? "";
+      if (nextId !== activeTabId) {
+        setActiveTabId(nextId);
+      }
+    }
+  }, [activeTabId, defaultTab, tabs]);
+
+  const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
+  if (!activeTab) return null;
+
+  return (
+    <div className="space-y-2">
+      {title && (
+        <div className="text-[11px] font-medium text-muted-foreground">
+          {title}
+        </div>
+      )}
+      <div
+        role="tablist"
+        className="flex flex-wrap items-center gap-1 rounded-lg border border-border/60 bg-surface/50 p-1"
+      >
+        {tabs.map((tab) => {
+          const isActive = tab.id === activeTab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={isActive}
+              onClick={() => {
+                onHideTooltip?.();
+                setActiveTabId(tab.id);
+              }}
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
+                isActive
+                  ? "bg-primary/15 text-primary shadow-sm ring-1 ring-primary/25"
+                  : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+              }`}
+            >
+              <span>{tab.label}</span>
+              {tab.badge && (
+                <span
+                  className={`rounded px-1 py-0 text-[9.5px] tabular-nums ${
+                    isActive
+                      ? "bg-primary/20 text-primary"
+                      : "bg-muted/70 text-muted-foreground"
+                  }`}
+                >
+                  {tab.badge}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+      <div role="tabpanel" className="space-y-2">
+        {activeTab.blocks.map((child, idx) => (
+          <BlockView
+            key={`${activeTab.id}-${idx}`}
+            block={child}
+            onSendItemToKanban={onSendItemToKanban}
+            onSendItemToIdea={onSendItemToIdea}
+            onNotify={onNotify}
+            onShowTooltip={onShowTooltip}
+            onHideTooltip={onHideTooltip}
+          />
+        ))}
+      </div>
+    </div>
+  );
+};
+
 const BlockView: React.FC<{
   block: InfoBlock;
   onSendItemToKanban?: (title: string, notes?: string) => void;
@@ -557,6 +670,19 @@ const BlockView: React.FC<{
             {block.text}
           </pre>
         </div>
+      );
+    case "tabs":
+      return (
+        <TabsBlockView
+          title={block.title}
+          defaultTab={block.defaultTab}
+          tabs={block.tabs}
+          onSendItemToKanban={onSendItemToKanban}
+          onSendItemToIdea={onSendItemToIdea}
+          onNotify={onNotify}
+          onShowTooltip={onShowTooltip}
+          onHideTooltip={onHideTooltip}
+        />
       );
   }
 };

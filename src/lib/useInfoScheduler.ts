@@ -25,7 +25,7 @@ import {
   stopInfoPushServer,
   syncInfoPushRules,
 } from "./infoRunner";
-import { matchesCronDate, parseInfoOutput } from "./infoProtocol";
+import { getLastCronOccurrence, parseInfoOutput } from "./infoProtocol";
 
 const MAX_HISTORY_PER_WIDGET = 10;
 const MAX_HISTORY_TEXT_CHARS = 32768;
@@ -33,15 +33,6 @@ const MAX_HISTORY_TEXT_CHARS = 32768;
 function truncatePreview(text: string): string {
   if (text.length <= MAX_HISTORY_TEXT_CHARS) return text;
   return text.slice(0, MAX_HISTORY_TEXT_CHARS) + "\n... [历史记录已截断]";
-}
-
-function getMinuteKey(date: Date): string {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, "0");
-  const d = String(date.getDate()).padStart(2, "0");
-  const hh = String(date.getHours()).padStart(2, "0");
-  const mm = String(date.getMinutes()).padStart(2, "0");
-  return `${y}-${m}-${d} ${hh}:${mm}`;
 }
 
 export interface InfoAlertStats {
@@ -84,8 +75,10 @@ export function useInfoScheduler({
   onNotifyRef.current = onNotify;
 
   const startupRanRef = useRef<Set<string>>(new Set());
+  const startupScheduledRef = useRef<Set<string>>(new Set());
+  const startupTimersRef = useRef<number[]>([]);
   const lastIntervalTickRef = useRef<Record<string, number>>({});
-  const lastCronMinuteRef = useRef<Record<string, string>>({});
+  const lastCronSlotRef = useRef<Record<string, number>>({});
   const saveCacheTimerRef = useRef<number | null>(null);
 
   const customDataDir = workspace.settings.customDataDir;
@@ -524,7 +517,16 @@ export function useInfoScheduler({
     [runWidget, onNotify]
   );
 
-  // Run-on-startup trigger (once per widget per app session, skipping push/container/control sources)
+  // Clean up any pending startup timers strictly on unmount
+  useEffect(() => {
+    return () => {
+      startupTimersRef.current.forEach((t) => window.clearTimeout(t));
+      startupTimersRef.current = [];
+      startupScheduledRef.current.clear();
+    };
+  }, []);
+
+  // Run-on-startup trigger (once per widget per app session, surviving re-renders / StrictMode)
   useEffect(() => {
     if (!loaded || !cacheLoaded) return;
     const widgets = workspace.infoWidgets ?? [];
@@ -536,30 +538,34 @@ export function useInfoScheduler({
         w.source.kind !== "web" &&
         w.schedule.runOnStartup &&
         !w.schedule.paused &&
-        !startupRanRef.current.has(w.id)
+        !startupRanRef.current.has(w.id) &&
+        !startupScheduledRef.current.has(w.id)
     );
     if (pending.length === 0) return;
 
-    const timers: number[] = [];
     pending.forEach((w, idx) => {
-      startupRanRef.current.add(w.id);
+      startupScheduledRef.current.add(w.id);
       const t = window.setTimeout(() => {
-        void runWidget(w, "startup");
+        startupScheduledRef.current.delete(w.id);
+        startupRanRef.current.add(w.id);
+        const latest = (workspaceRef.current.infoWidgets ?? []).find(
+          (item) => item.id === w.id
+        );
+        if (latest && !latest.schedule.paused) {
+          void runWidget(latest, "startup");
+        }
       }, 250 + idx * 250);
-      timers.push(t);
+      startupTimersRef.current.push(t);
     });
-    return () => {
-      timers.forEach((t) => window.clearTimeout(t));
-    };
   }, [loaded, cacheLoaded, workspace.infoWidgets, runWidget]);
 
-  // Background interval & cron ticker (1s resolution, skipping push/container/control sources)
+  // Background interval & cron ticker (with missed-Cron catch-up and wake/focus check)
   useEffect(() => {
     if (!loaded || !cacheLoaded) return;
-    const timer = window.setInterval(() => {
+
+    const tickSchedules = () => {
       const now = new Date();
       const nowMs = now.getTime();
-      const minuteKey = getMinuteKey(now);
       const widgets = workspaceRef.current.infoWidgets ?? [];
 
       for (const w of widgets) {
@@ -588,16 +594,40 @@ export function useInfoScheduler({
             void runWidget(w, "schedule");
           }
         } else if (w.schedule.mode === "cron" && w.schedule.cron) {
-          if (lastCronMinuteRef.current[w.id] === minuteKey) continue;
-          if (matchesCronDate(w.schedule.cron, now)) {
-            lastCronMinuteRef.current[w.id] = minuteKey;
+          const lastSlot = getLastCronOccurrence(w.schedule.cron, now);
+          if (!lastSlot) continue;
+          const slotMs = lastSlot.getTime();
+          if ((lastCronSlotRef.current[w.id] ?? 0) >= slotMs) continue;
+
+          const lastRanMs = state?.lastResult?.ranAt
+            ? Date.parse(state.lastResult.ranAt) || 0
+            : 0;
+          const createdMs = w.createdAt ? Date.parse(w.createdAt) || 0 : 0;
+          const baselineMs = Math.max(lastRanMs, createdMs);
+          if (baselineMs < slotMs) {
+            lastCronSlotRef.current[w.id] = slotMs;
             void runWidget(w, "schedule");
           }
         }
       }
-    }, 1000);
+    };
 
-    return () => window.clearInterval(timer);
+    const initialTimer = window.setTimeout(tickSchedules, 300);
+    const intervalTimer = window.setInterval(tickSchedules, 1000);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        tickSchedules();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("focus", tickSchedules);
+
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.clearInterval(intervalTimer);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", tickSchedules);
+    };
   }, [loaded, cacheLoaded, runWidget]);
 
   const alertStats = useMemo<InfoAlertStats>(() => {
