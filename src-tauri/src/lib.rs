@@ -453,6 +453,9 @@ fn export_idea_markdown_impl(
 }
 
 fn toggle_capture(app: &AppHandle) {
+    static CAPTURE_WINDOW_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = CAPTURE_WINDOW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     if let Some(win) = app.get_webview_window("capture") {
         let is_visible = win.is_visible().unwrap_or(false);
         if is_visible {
@@ -2773,11 +2776,248 @@ fn hide_capture_window(app: AppHandle) {
 }
 
 #[tauri::command]
-fn open_capture_window(app: AppHandle) {
-    toggle_capture(&app);
+async fn open_capture_window(app: AppHandle) -> Result<(), String> {
+    run_blocking(move || {
+        toggle_capture(&app);
+        Ok(())
+    })
+    .await
+}
+
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn resolve_docs_request_path(raw_target: &str) -> Option<String> {
+    let without_fragment = raw_target.split('#').next().unwrap_or("");
+    let raw_path = without_fragment.split('?').next().unwrap_or("");
+    let decoded = percent_decode_path(raw_path);
+    if decoded.contains("..") || decoded.contains('\\') || decoded.contains('\0') {
+        return None;
+    }
+
+    if decoded == "/" || decoded == "/docs" || decoded == "/docs/" {
+        return Some("docs/index.html".to_string());
+    }
+    if decoded == "/favicon.ico" {
+        return Some("docs/logo.svg".to_string());
+    }
+    if !decoded.starts_with("/docs/") {
+        return None;
+    }
+    if decoded.ends_with('/') {
+        Some(format!("{}index.html", decoded.trim_start_matches('/')))
+    } else {
+        Some(decoded.trim_start_matches('/').to_string())
+    }
+}
+
+fn load_docs_asset(app: &AppHandle, rel: &str) -> Option<(String, Vec<u8>)> {
+    let mut candidates = vec![rel.to_string()];
+    let last_seg = rel.rsplit('/').next().unwrap_or(rel);
+    if !last_seg.is_empty() && !last_seg.contains('.') {
+        candidates.push(format!("{}.html", rel));
+        candidates.push(format!("{}/index.html", rel));
+    }
+
+    let dev_roots = [
+        PathBuf::from("../public"),
+        PathBuf::from("../dist"),
+        PathBuf::from("public"),
+        PathBuf::from("dist"),
+    ];
+
+    for candidate in candidates {
+        if let Some(asset) = app.asset_resolver().get(candidate.clone()) {
+            let guessed = guess_mime(&candidate);
+            let mime = if guessed == "application/octet-stream" && !asset.mime_type.is_empty() {
+                asset.mime_type.clone()
+            } else {
+                guessed.to_string()
+            };
+            return Some((mime, asset.bytes.to_vec()));
+        }
+
+        for root in &dev_roots {
+            let p = root.join(&candidate);
+            if p.is_file() {
+                if let Ok(bytes) = fs::read(&p) {
+                    return Some((guess_mime(&candidate).to_string(), bytes));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn send_docs_http_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    include_body: bool,
+    extra_headers: &str,
+) {
+    let header = format!(
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
+        status,
+        content_type,
+        body.len(),
+        extra_headers
+    );
+    let _ = stream.write_all(header.as_bytes());
+    if include_body && !body.is_empty() {
+        let _ = stream.write_all(body);
+    }
+    let _ = stream.flush();
+}
+
+fn handle_docs_client(mut stream: TcpStream, app: AppHandle) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= 16384 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let raw_req = String::from_utf8_lossy(&buf);
+    let first_line = raw_req.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("/");
+
+    if method != "GET" && method != "HEAD" {
+        send_docs_http_response(
+            &mut stream,
+            "405 Method Not Allowed",
+            "text/plain; charset=utf-8",
+            b"Method Not Allowed",
+            false,
+            "",
+        );
+        return;
+    }
+
+    let include_body = method == "GET";
+    let raw_path = target.split('#').next().unwrap_or("").split('?').next().unwrap_or("");
+    if raw_path == "/" || raw_path == "/docs" {
+        send_docs_http_response(
+            &mut stream,
+            "302 Found",
+            "text/plain; charset=utf-8",
+            b"",
+            false,
+            "Location: /docs/\r\n",
+        );
+        return;
+    }
+
+    if let Some(rel) = resolve_docs_request_path(target) {
+        if let Some((mime, bytes)) = load_docs_asset(&app, &rel) {
+            send_docs_http_response(
+                &mut stream,
+                "200 OK",
+                &mime,
+                &bytes,
+                include_body,
+                "Cache-Control: no-cache\r\n",
+            );
+            return;
+        }
+    }
+
+    if let Some((mime, bytes)) = load_docs_asset(&app, "docs/404.html") {
+        send_docs_http_response(
+            &mut stream,
+            "404 Not Found",
+            &mime,
+            &bytes,
+            include_body,
+            "Cache-Control: no-cache\r\n",
+        );
+        return;
+    }
+
+    send_docs_http_response(
+        &mut stream,
+        "404 Not Found",
+        "text/plain; charset=utf-8",
+        b"Not Found",
+        include_body,
+        "",
+    );
+}
+
+fn ensure_local_docs_server(app: &AppHandle) -> Result<u16, String> {
+    static DOCS_SERVER_PORT: Mutex<Option<u16>> = Mutex::new(None);
+    let mut guard = DOCS_SERVER_PORT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(port) = *guard {
+        return Ok(port);
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("启动本地离线文档服务失败: {}", e))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("获取离线文档端口失败: {}", e))?
+        .port();
+    let app_handle = app.clone();
+
+    thread::spawn(move || {
+        for incoming in listener.incoming() {
+            match incoming {
+                Ok(stream) => {
+                    let app_clone = app_handle.clone();
+                    thread::spawn(move || handle_docs_client(stream, app_clone));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    write_log_line(
+        "INFO",
+        "docs",
+        &format!("Started offline docs server on http://127.0.0.1:{}/docs/", port),
+        None,
+        None,
+    );
+    *guard = Some(port);
+    Ok(port)
 }
 
 fn open_docs_window_internal(app: &AppHandle, subpath: Option<String>) -> Result<(), String> {
+    static DOCS_WINDOW_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = DOCS_WINDOW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     let raw = subpath.unwrap_or_else(|| "index.html".to_string());
     let cleaned = raw
         .trim()
@@ -2793,50 +3033,14 @@ fn open_docs_window_internal(app: &AppHandle, subpath: Option<String>) -> Result
     };
     let app_rel = format!("docs/{}", rel);
 
-    if let Some(win) = app.get_webview_window("docs") {
-        if let Ok(target_js) = serde_json::to_string(&format!("/{}", app_rel)) {
-            let _ = win.eval(&format!("window.location.assign({});", target_js));
-        }
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_focus();
-        return Ok(());
-    }
-
-    let win = WebviewWindowBuilder::new(app, "docs", WebviewUrl::App(app_rel.into()))
-        .title("ShibaPlan Documentation · 使用说明与接口文档")
-        .inner_size(1120.0, 780.0)
-        .min_inner_size(760.0, 520.0)
-        .center()
-        .resizable(true)
-        .decorations(true)
-        .on_navigation(|url| {
-            let scheme = url.scheme();
-            if scheme == "tauri" || url.host_str() == Some("tauri.localhost") {
-                return true;
-            }
-            if (scheme == "http" || scheme == "https")
-                && matches!(url.host_str(), Some("127.0.0.1") | Some("localhost"))
-            {
-                return true;
-            }
-            if scheme == "http" || scheme == "https" {
-                let _ = open_external_url_impl(url.as_str().to_string());
-                return false;
-            }
-            true
-        })
-        .build()
-        .map_err(|e| format!("打开离线文档窗口失败: {}", e))?;
-
-    let _ = win.show();
-    let _ = win.set_focus();
-    Ok(())
+    let port = ensure_local_docs_server(app)?;
+    let url = format!("http://127.0.0.1:{}/{}", port, app_rel);
+    open_external_url_impl(url)
 }
 
 #[tauri::command]
-fn open_docs_window(app: AppHandle, subpath: Option<String>) -> Result<(), String> {
-    open_docs_window_internal(&app, subpath)
+async fn open_docs_window(app: AppHandle, subpath: Option<String>) -> Result<(), String> {
+    run_blocking(move || open_docs_window_internal(&app, subpath)).await
 }
 
 #[tauri::command]
@@ -2852,8 +3056,10 @@ fn open_external_url_impl(url: String) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
         Command::new("cmd")
             .args(["/C", "start", "", trimmed])
+            .creation_flags(0x08000000)
             .spawn()
             .map_err(|e| format!("打开外部链接失败: {}", e))?;
     }
@@ -2902,7 +3108,10 @@ pub fn run() {
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
                     if event.state() == ShortcutState::Pressed {
-                        toggle_capture(app);
+                        let app_handle = app.clone();
+                        thread::spawn(move || {
+                            toggle_capture(&app_handle);
+                        });
                     }
                 })
                 .build(),
@@ -2948,9 +3157,19 @@ pub fn run() {
                 .tooltip("ShibaPlan - 设计/开发/评测节奏工作台")
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "open_main" => show_main(app),
-                    "quick_capture" => toggle_capture(app),
+                    "quick_capture" => {
+                        let app_handle = app.clone();
+                        thread::spawn(move || {
+                            toggle_capture(&app_handle);
+                        });
+                    }
                     "open_docs" => {
-                        let _ = open_docs_window_internal(app, None);
+                        let app_handle = app.clone();
+                        thread::spawn(move || {
+                            if let Err(e) = open_docs_window_internal(&app_handle, None) {
+                                write_log_line("ERROR", "docs", &e, None, None);
+                            }
+                        });
                     }
                     "quit" => {
                         if let Some(mgr) = app.try_state::<window_state::WindowStateManager>() {
@@ -3123,4 +3342,40 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running ShibaPlan");
+}
+
+#[cfg(test)]
+mod docs_server_tests {
+    use super::resolve_docs_request_path;
+
+    #[test]
+    fn resolves_valid_docs_paths() {
+        assert_eq!(
+            resolve_docs_request_path("/").as_deref(),
+            Some("docs/index.html")
+        );
+        assert_eq!(
+            resolve_docs_request_path("/docs").as_deref(),
+            Some("docs/index.html")
+        );
+        assert_eq!(
+            resolve_docs_request_path("/docs/").as_deref(),
+            Some("docs/index.html")
+        );
+        assert_eq!(
+            resolve_docs_request_path("/docs/en/").as_deref(),
+            Some("docs/en/index.html")
+        );
+        assert_eq!(
+            resolve_docs_request_path("/docs/api/push-webhook.html?foo=1#bar").as_deref(),
+            Some("docs/api/push-webhook.html")
+        );
+    }
+
+    #[test]
+    fn rejects_traversal_and_non_docs_paths() {
+        assert_eq!(resolve_docs_request_path("/docs/../secret.txt"), None);
+        assert_eq!(resolve_docs_request_path("/docs/%2e%2e/secret.txt"), None);
+        assert_eq!(resolve_docs_request_path("/api/workspace"), None);
+    }
 }
