@@ -6,7 +6,7 @@ hero:
   text: "克制、本地优先的个人节奏工作台"
   tagline: "面向设计、开发与评测工作流 · 无边框原生桌面体验 · 数据完全本地掌控 · 内置开放自动化与 Webhook 接口"
   image:
-    src: /logo.svg
+    src: /logo.png
     alt: ShibaPlan
   actions:
     - theme: brand

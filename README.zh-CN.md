@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="./docs/logo.svg" alt="ShibaPlan Logo" width="84" height="84" />
+  <img src="./docs/logo.png" alt="ShibaPlan Logo" width="84" height="84" />
   <h1>ShibaPlan</h1>
   <p><strong>克制、本地优先的个人工作台，面向设计、开发与评测工作流。</strong></p>
   <p>

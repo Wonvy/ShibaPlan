@@ -6,7 +6,7 @@ hero:
   text: "Restrained, Local-First Personal Workspace"
   tagline: "Built for design, dev & eval workflows · Frameless native desktop · Full local data ownership · Open automation & Webhook APIs"
   image:
-    src: /logo.svg
+    src: /logo.png
     alt: ShibaPlan
   actions:
     - theme: brand

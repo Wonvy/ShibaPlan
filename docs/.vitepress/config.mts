@@ -10,10 +10,10 @@ export default defineConfig({
   cleanUrls: false,
   lastUpdated: false,
   head: [
-    ["link", { rel: "icon", type: "image/svg+xml", href: `${isGhPages ? "/ShibaPlan/" : "/docs/"}logo.svg` }],
+    ["link", { rel: "icon", type: "image/png", href: `${isGhPages ? "/ShibaPlan/" : "/docs/"}logo.png` }],
   ],
   themeConfig: {
-    logo: "/logo.svg",
+    logo: "/logo.png",
     socialLinks: [
       { icon: "github", link: "https://github.com/Wonvy/ShibaPlan" },
     ],

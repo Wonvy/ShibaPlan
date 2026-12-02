@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="./docs/logo.svg" alt="ShibaPlan Logo" width="84" height="84" />
+  <img src="./docs/logo.png" alt="ShibaPlan Logo" width="84" height="84" />
   <h1>ShibaPlan</h1>
   <p><strong>A calm, local-first desktop workspace for Design, Development &amp; Evaluation.</strong></p>
   <p>

@@ -2817,7 +2817,7 @@ fn resolve_docs_request_path(raw_target: &str) -> Option<String> {
         return Some("docs/index.html".to_string());
     }
     if decoded == "/favicon.ico" {
-        return Some("docs/logo.svg".to_string());
+        return Some("docs/logo.png".to_string());
     }
     if !decoded.starts_with("/docs/") {
         return None;
