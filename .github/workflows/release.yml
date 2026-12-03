@@ -110,8 +110,6 @@ jobs:
             args: ""
           - platform: macos-latest
             args: "--target aarch64-apple-darwin"
-          - platform: macos-latest
-            args: "--target x86_64-apple-darwin"
           - platform: ubuntu-22.04
             args: ""
 
@@ -162,9 +160,21 @@ jobs:
           includeUpdaterJson: false
           args: ${{ matrix.args }}
 
+      - name: Build and upload Tauri desktop bundles (macOS Intel)
+        if: matrix.platform == 'macos-latest'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          releaseId: ${{ needs.prepare-release.outputs.release_id }}
+          includeUpdaterJson: false
+          args: "--target x86_64-apple-darwin"
+
   publish-release:
     needs: [prepare-release, publish-tauri]
-    if: needs.prepare-release.outputs.should_release == 'true'
+    if: ${{ always() && needs.prepare-release.result == 'success' && needs.prepare-release.outputs.should_release == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -294,6 +304,16 @@ jobs:
             if (keys.length === 0) {
               core.setFailed("No signed updater assets found to build latest.json.");
               return;
+            }
+            if (!platforms["windows-x86_64"]) {
+              core.setFailed("Required Windows signed updater asset missing; aborting release publish.");
+              return;
+            }
+            if (!platforms["darwin-aarch64"] || !platforms["darwin-x86_64"]) {
+              core.warning("macOS signed updater asset(s) missing (likely runner capacity cancellation). Publishing available platforms; re-run or trigger workflow_dispatch to backfill macOS.");
+            }
+            if (!platforms["linux-x86_64"]) {
+              core.warning("Linux signed updater asset missing. Publishing available platforms; re-run or trigger workflow_dispatch to backfill Linux.");
             }
 
             const latestJson = JSON.stringify(
