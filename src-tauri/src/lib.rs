@@ -19,6 +19,7 @@ use tauri::{
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
+mod caldav;
 mod info_runner;
 mod window_state;
 
@@ -3339,6 +3340,10 @@ pub fn run() {
             info_runner::sync_info_push_rules,
             info_runner::fetch_web_metadata,
             info_runner::get_bundled_extension_dir,
+            caldav::caldav_list_calendars,
+            caldav::caldav_create_calendar,
+            caldav::caldav_sync_events,
+            caldav::export_calendar_ics,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ShibaPlan");

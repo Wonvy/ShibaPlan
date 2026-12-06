@@ -3,6 +3,7 @@ import {
   ArrowDownToLine,
   BookOpen,
   Bot,
+  CalendarCheck2,
   Check,
   Copy,
   DatabaseBackup,
@@ -29,11 +30,17 @@ import {
 } from "lucide-react";
 import {
   AIProviderProfile,
+  CalendarSyncConfig,
   ProjectArchiveDir,
   ProjectDateMode,
   ThemeMode,
   WorkspaceData,
 } from "../types";
+import { CalendarSyncSettingsPanel } from "./CalendarSyncSettingsPanel";
+import {
+  getCalendarSyncConfig,
+  isCalendarSyncConfigured,
+} from "../lib/calendarSync";
 import {
   AI_PROVIDER_PRESETS,
   detectProviderFromApiKey,
@@ -73,6 +80,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "./ui/dialog";
 export type SettingsTabId =
   | "appearance"
   | "projects"
+  | "calendar"
   | "ai"
   | "data"
   | "logs"
@@ -93,6 +101,12 @@ interface SettingsDialogProps {
   onExportBackup: () => void;
   onImportBackup: (e: React.ChangeEvent<HTMLInputElement>) => void;
   onNotify: (msg: string) => void;
+  calendarSyncing?: boolean;
+  onSyncCalendarNow?: (options?: {
+    forceFull?: boolean;
+    silent?: boolean;
+    overrideConfig?: CalendarSyncConfig;
+  }) => Promise<unknown>;
 }
 
 export const SettingsDialog: React.FC<SettingsDialogProps> = ({
@@ -110,6 +124,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   onExportBackup,
   onImportBackup,
   onNotify,
+  calendarSyncing = false,
+  onSyncCalendarNow,
 }) => {
   const {
     t,
@@ -596,6 +612,12 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       icon: <FolderArchive className="h-3.5 w-3.5" />,
     },
     {
+      id: "calendar",
+      label: "日历同步",
+      icon: <CalendarCheck2 className="h-3.5 w-3.5" />,
+      badge: isCalendarSyncConfigured(getCalendarSyncConfig(workspace)),
+    },
+    {
       id: "ai",
       label: "AI 模型",
       icon: <Bot className="h-3.5 w-3.5" />,
@@ -1077,6 +1099,19 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                   )}
                 </div>
               </div>
+            )}
+
+            {/* TAB: CALENDAR SYNC (iCloud / CalDAV) */}
+            {activeTab === "calendar" && (
+              <CalendarSyncSettingsPanel
+                workspace={workspace}
+                onUpdate={onUpdate}
+                calendarSyncing={calendarSyncing}
+                onSyncNow={
+                  onSyncCalendarNow ?? (async () => {})
+                }
+                onNotify={onNotify}
+              />
             )}
 
             {/* TAB 3: AI & AUTO-FETCH MODELS */}

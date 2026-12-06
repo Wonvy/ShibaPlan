@@ -2,23 +2,36 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   BookOpen,
   Calendar as CalendarIcon,
+  CalendarCheck2,
   Check,
   ChevronLeft,
   ChevronRight,
   Clock,
+  Cloud,
+  Download,
+  Loader2,
   Plus,
+  Settings2,
   ShieldAlert,
   Star,
-  X,
 } from "lucide-react";
 import {
   BoardColumn,
   COLUMN_COLORS,
   EFFORT_MINUTES,
   MemoItem,
+  ProjectItem,
   TaskItem,
   WorkspaceData,
 } from "../types";
+import {
+  buildMemoCalendarEvent,
+  buildTaskCalendarEvent,
+  exportEventsToIcs,
+  getCalendarSyncConfig,
+  isMemoSelectedForCalendar,
+  isTaskSelectedForCalendar,
+} from "../lib/calendarSync";
 import {
   formatExpiryLabel,
   getDaysUntilExpiry,
@@ -43,6 +56,12 @@ interface CalendarViewProps {
   workspace: WorkspaceData;
   onUpdate: (next: WorkspaceData) => void;
   onOpenMemo?: (memoId: string) => void;
+  calendarSyncConfigured?: boolean;
+  calendarSyncedCount?: number;
+  calendarSyncing?: boolean;
+  onSyncCalendarNow?: () => void;
+  onOpenCalendarSyncSettings?: () => void;
+  onNotify?: (msg: string) => void;
 }
 
 const WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"];
@@ -58,6 +77,12 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   workspace,
   onUpdate,
   onOpenMemo,
+  calendarSyncConfigured = false,
+  calendarSyncedCount = 0,
+  calendarSyncing = false,
+  onSyncCalendarNow,
+  onOpenCalendarSyncSettings,
+  onNotify,
 }) => {
   const { t } = useI18n();
   const weekdays = useMemo(() => t("calendar.weekdays").split(","), [t]);
@@ -79,9 +104,21 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const [quickTitle, setQuickTitle] = useState("");
   const [quickTime, setQuickTime] = useState("");
+  const [quickSyncCalendar, setQuickSyncCalendar] = useState(false);
   const [quickColId, setQuickColId] = useState(
     workspace.columns[0]?.id ?? ""
   );
+
+  const calSyncConfig = useMemo(
+    () => getCalendarSyncConfig(workspace),
+    [workspace]
+  );
+
+  const projectMap = useMemo(() => {
+    const map = new Map<string, ProjectItem>();
+    workspace.projects.forEach((p) => map.set(p.id, p));
+    return map;
+  }, [workspace.projects]);
 
   // Hover-to-paste on any calendar date cell
   useEffect(() => {
@@ -312,6 +349,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       columnId: colId,
       dueDate: selectedDate,
       startTime: quickTime || undefined,
+      syncToCalendar: quickSyncCalendar ? true : undefined,
       importance: 2,
       effort: "S",
       estimatedMinutes: EFFORT_MINUTES.S,
@@ -325,6 +363,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     });
     setQuickTitle("");
     setQuickTime("");
+    setQuickSyncCalendar(false);
   };
 
   const handleDropOnDate = (e: React.DragEvent, dateKey: string) => {
@@ -416,6 +455,74 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     });
   };
 
+  const toggleTaskCalendarSync = (task: TaskItem) => {
+    const currentlySelected = isTaskSelectedForCalendar(task, calSyncConfig);
+    const nextFlag = !currentlySelected;
+    onUpdate({
+      ...workspace,
+      tasks: workspace.tasks.map((item) =>
+        item.id === task.id ? { ...item, syncToCalendar: nextFlag } : item
+      ),
+    });
+    onNotify?.(
+      nextFlag
+        ? calendarSyncConfigured
+          ? `已加入系统日历同步：${task.title}`
+          : `已标记同步：${task.title}（前往「日历同步」配置 iCloud 即可自动推送）`
+        : `已取消同步到系统日历：${task.title}`
+    );
+  };
+
+  const toggleMemoCalendarSync = (memo: MemoItem) => {
+    const currentlySelected = isMemoSelectedForCalendar(memo, calSyncConfig);
+    const nextFlag = !currentlySelected;
+    onUpdate({
+      ...workspace,
+      memos: workspace.memos.map((item) =>
+        item.id === memo.id ? { ...item, syncToCalendar: nextFlag } : item
+      ),
+    });
+    onNotify?.(
+      nextFlag
+        ? `已加入系统日历同步：${memo.title || "未命名笔记"}`
+        : `已取消同步到系统日历：${memo.title || "未命名笔记"}`
+    );
+  };
+
+  const handleExportSingleTaskIcs = async (task: TaskItem) => {
+    const ev = buildTaskCalendarEvent(task, calSyncConfig, columnMap, projectMap);
+    if (!ev) return;
+    try {
+      await exportEventsToIcs({
+        events: [ev],
+        filename: `${task.dueDate}-${task.title.slice(0, 24)}.ics`,
+        calendarName: calSyncConfig.calendarName || "ShibaPlan",
+        openAfter: true,
+        customDataDir: workspace.settings.customDataDir,
+      });
+      onNotify?.(`已导出「${task.title}」到系统日历 (.ics)`);
+    } catch (err) {
+      onNotify?.(err instanceof Error ? err.message : "导出 .ics 失败");
+    }
+  };
+
+  const handleExportSingleMemoIcs = async (memo: MemoItem) => {
+    const ev = buildMemoCalendarEvent(memo, calSyncConfig);
+    if (!ev) return;
+    try {
+      await exportEventsToIcs({
+        events: [ev],
+        filename: `${memo.expiresAt}-${(memo.title || "memo").slice(0, 24)}.ics`,
+        calendarName: calSyncConfig.calendarName || "ShibaPlan",
+        openAfter: true,
+        customDataDir: workspace.settings.customDataDir,
+      });
+      onNotify?.(`已导出「${memo.title || "到期备忘"}」到系统日历 (.ics)`);
+    } catch (err) {
+      onNotify?.(err instanceof Error ? err.message : "导出 .ics 失败");
+    }
+  };
+
   const hoveredTasks = hoveredDate ? tasksByDate.get(hoveredDate) ?? [] : [];
   const hoveredMemos = hoveredDate ? memosByDate.get(hoveredDate) ?? [] : [];
   const hoveredDailyNotes = hoveredDate
@@ -443,27 +550,83 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
           </h2>
         </div>
 
-        <div className="flex items-center rounded-md border border-border bg-surface p-0.5">
-          <button
-            onClick={() => shiftMonth(-1)}
-            className="flex h-6 w-6 items-center justify-center rounded-[4px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-            title={t("calendar.prevMonth")}
-          >
-            <ChevronLeft className="h-3.5 w-3.5" />
-          </button>
-          <button
-            onClick={jumpToday}
-            className="h-6 rounded-[4px] px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
-          >
-            {t("common.today")}
-          </button>
-          <button
-            onClick={() => shiftMonth(1)}
-            className="flex h-6 w-6 items-center justify-center rounded-[4px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-            title={t("calendar.nextMonth")}
-          >
-            <ChevronRight className="h-3.5 w-3.5" />
-          </button>
+        <div className="flex items-center gap-2">
+          {/* System Calendar Sync Quick Control */}
+          <div className="flex items-center rounded-md border border-border bg-surface p-0.5">
+            {calendarSyncConfigured ? (
+              <>
+                <button
+                  type="button"
+                  disabled={calendarSyncing}
+                  onClick={() => onSyncCalendarNow?.()}
+                  className="flex h-6 items-center gap-1.5 rounded-[4px] px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-60"
+                  title={
+                    calSyncConfig.lastSyncSummary
+                      ? `点击立即同步至「${calSyncConfig.calendarName || "iCloud"}」\n上次：${calSyncConfig.lastSyncSummary}`
+                      : `点击立即同步至「${calSyncConfig.calendarName || "iCloud"}」`
+                  }
+                >
+                  {calendarSyncing ? (
+                    <Loader2 className="h-3 w-3 animate-spin text-primary" />
+                  ) : (
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                  )}
+                  <span className="hidden sm:inline">
+                    {calendarSyncing ? "同步中" : "同步日历"}
+                  </span>
+                  <span className="font-mono text-[11px] text-muted-foreground">
+                    {calendarSyncedCount}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenCalendarSyncSettings?.()}
+                  className="flex h-6 w-6 items-center justify-center rounded-[4px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  title="日历同步设置（iCloud / CalDAV）"
+                >
+                  <Settings2 className="h-3.5 w-3.5" />
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => onOpenCalendarSyncSettings?.()}
+                className="flex h-6 items-center gap-1.5 rounded-[4px] px-2 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                title="配置 iCloud / CalDAV 同步到 iPhone / Mac / Windows 系统日历"
+              >
+                <Cloud className="h-3.5 w-3.5 text-primary" />
+                <span className="hidden sm:inline">同步到系统日历</span>
+                {calendarSyncedCount > 0 && (
+                  <span className="font-mono text-[11px] text-primary">
+                    {calendarSyncedCount}
+                  </span>
+                )}
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center rounded-md border border-border bg-surface p-0.5">
+            <button
+              onClick={() => shiftMonth(-1)}
+              className="flex h-6 w-6 items-center justify-center rounded-[4px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              title={t("calendar.prevMonth")}
+            >
+              <ChevronLeft className="h-3.5 w-3.5" />
+            </button>
+            <button
+              onClick={jumpToday}
+              className="h-6 rounded-[4px] px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+            >
+              {t("common.today")}
+            </button>
+            <button
+              onClick={() => shiftMonth(1)}
+              className="flex h-6 w-6 items-center justify-center rounded-[4px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              title={t("calendar.nextMonth")}
+            >
+              <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
         </div>
       </div>
 
@@ -621,10 +784,13 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                       className={`flex items-center gap-1 rounded border px-1.5 py-0.5 text-xs ${pillTone}`}
                     >
                       <ShieldAlert className="h-3 w-3 shrink-0" />
-                      <span className="truncate">
+                      <span className="truncate flex-1">
                         {memo.tag ? `[${memo.tag}] ` : ""}
                         {memo.title || "未命名笔记"}
                       </span>
+                      {isMemoSelectedForCalendar(memo, calSyncConfig) && (
+                        <CalendarCheck2 className="h-2.5 w-2.5 shrink-0 opacity-85" />
+                      )}
                     </div>
                   );
                 })}
@@ -658,7 +824,13 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                           {task.startTime}
                         </span>
                       )}
-                      <span className="truncate">{task.title}</span>
+                      <span className="truncate flex-1">{task.title}</span>
+                      {isTaskSelectedForCalendar(task, calSyncConfig) && (
+                        <CalendarCheck2
+                          className="h-2.5 w-2.5 shrink-0 text-primary"
+                          aria-label="已选同步至系统日历"
+                        />
+                      )}
                     </div>
                   );
                 })}
@@ -850,17 +1022,23 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                 {selectedMemos.map((memo) => {
                   const daysLeft = getDaysUntilExpiry(memo.expiresAt);
                   const urgency = getExpiryUrgency(daysLeft);
+                  const memoSynced = isMemoSelectedForCalendar(
+                    memo,
+                    calSyncConfig
+                  );
                   return (
-                    <button
+                    <div
                       key={`sel-memo-${memo.id}`}
-                      type="button"
-                      onClick={() => {
-                        setSelectedDate(null);
-                        onOpenMemo?.(memo.id);
-                      }}
-                      className="flex w-full items-center justify-between gap-2 rounded-xl border border-border/70 bg-background px-3 py-2 text-left transition-colors hover:border-primary/40 hover:bg-accent/50"
+                      className="flex w-full items-center justify-between gap-2 rounded-xl border border-border/70 bg-background px-3 py-2 transition-colors hover:border-primary/40"
                     >
-                      <div className="flex min-w-0 items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedDate(null);
+                          onOpenMemo?.(memo.id);
+                        }}
+                        className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                      >
                         <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-500" />
                         <div className="min-w-0">
                           <div className="truncate text-xs font-medium text-foreground">
@@ -870,17 +1048,43 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                             {memo.tag || "笔记"} · 点击前往查看或续期
                           </div>
                         </div>
-                      </div>
-                      {daysLeft !== null && (
-                        <span
-                          className={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[11px] ${getExpiryBadgeClass(
-                            urgency
-                          )}`}
+                      </button>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {daysLeft !== null && (
+                          <span
+                            className={`rounded border px-1.5 py-0.5 font-mono text-[11px] ${getExpiryBadgeClass(
+                              urgency
+                            )}`}
+                          >
+                            {formatExpiryLabel(daysLeft)}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => toggleMemoCalendarSync(memo)}
+                          className={`flex h-6 w-6 items-center justify-center rounded-md border transition-colors ${
+                            memoSynced
+                              ? "border-primary/40 bg-primary/15 text-primary"
+                              : "border-transparent text-muted-foreground hover:bg-accent hover:text-foreground"
+                          }`}
+                          title={
+                            memoSynced
+                              ? "已开启系统日历同步（点击取消）"
+                              : "同步此到期提醒到系统日历"
+                          }
                         >
-                          {formatExpiryLabel(daysLeft)}
-                        </span>
-                      )}
-                    </button>
+                          <CalendarCheck2 className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleExportSingleMemoIcs(memo)}
+                          className="flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                          title="导出单条 .ics 添加到系统日历"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
                   );
                 })}
               </div>
@@ -896,6 +1100,10 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
               selectedTasks.map((task) => {
                 const col = columnMap.get(task.columnId);
                 const isDone = task.status === "done";
+                const taskSynced = isTaskSelectedForCalendar(
+                  task,
+                  calSyncConfig
+                );
                 return (
                   <div
                     key={task.id}
@@ -940,6 +1148,36 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                         </div>
                       </div>
                     </div>
+
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => toggleTaskCalendarSync(task)}
+                        className={`flex h-6 items-center gap-1 rounded-md border px-1.5 text-[11px] transition-colors ${
+                          taskSynced
+                            ? "border-primary/40 bg-primary/15 text-primary font-medium"
+                            : "border-transparent text-muted-foreground hover:bg-accent hover:text-foreground"
+                        }`}
+                        title={
+                          taskSynced
+                            ? "已加入系统日历同步（点击取消）"
+                            : "勾选同步此日程到系统日历"
+                        }
+                      >
+                        <CalendarCheck2 className="h-3.5 w-3.5" />
+                        <span className="hidden sm:inline">
+                          {taskSynced ? "已同步" : "同步"}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleExportSingleTaskIcs(task)}
+                        className="flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                        title="导出单条 .ics 添加到系统日历"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   </div>
                 );
               })
@@ -971,6 +1209,19 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                     clearable
                     className="w-28"
                   />
+                  <button
+                    type="button"
+                    onClick={() => setQuickSyncCalendar((v) => !v)}
+                    className={`flex h-8 items-center gap-1 rounded-md border px-2 text-xs transition-colors ${
+                      quickSyncCalendar
+                        ? "border-primary/45 bg-primary/15 text-primary font-medium"
+                        : "border-border bg-surface text-muted-foreground hover:text-foreground"
+                    }`}
+                    title="新建时自动勾选同步到系统日历"
+                  >
+                    <CalendarCheck2 className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">同步日历</span>
+                  </button>
                 </div>
                 <Button type="submit" disabled={!quickTitle.trim()}>
                   <Plus className="h-3.5 w-3.5" />

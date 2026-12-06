@@ -1,4 +1,23 @@
-import { IdeaItem, InfoBoard, WorkspaceData } from "../types";
+import { CalendarSyncConfig, IdeaItem, InfoBoard, WorkspaceData } from "../types";
+
+export function createDefaultCalendarSyncConfig(): CalendarSyncConfig {
+  return {
+    enabled: false,
+    provider: "icloud",
+    serverUrl: "https://caldav.icloud.com",
+    username: "",
+    password: "",
+    calendarUrl: "",
+    calendarName: "",
+    autoSync: true,
+    reminderMinutes: 15,
+    allDayReminderHour: 9,
+    completedBehavior: "mark_done",
+    autoSyncColumnIds: [],
+    autoSyncProjectIds: [],
+    autoSyncExpiringMemos: false,
+  };
+}
 
 export function createDefaultInfoBoards(): InfoBoard[] {
   return [
@@ -92,6 +111,7 @@ export function createDefaultWorkspace(): WorkspaceData {
         allowLan: false,
         autoCreate: true,
       },
+      calendarSync: createDefaultCalendarSyncConfig(),
     },
   };
 }
@@ -171,6 +191,56 @@ function normalizeWorkspace(raw: Partial<WorkspaceData>): WorkspaceData {
         allowLan: raw.settings?.infoPush?.allowLan ?? false,
         autoCreate: raw.settings?.infoPush?.autoCreate ?? true,
       },
+      calendarSync: (() => {
+        const def = createDefaultCalendarSyncConfig();
+        const cs = raw.settings?.calendarSync;
+        if (!cs || typeof cs !== "object") return def;
+        return {
+          enabled: Boolean(cs.enabled),
+          provider: cs.provider === "custom" ? "custom" : "icloud",
+          serverUrl:
+            typeof cs.serverUrl === "string" && cs.serverUrl.trim()
+              ? cs.serverUrl.trim()
+              : def.serverUrl,
+          username: typeof cs.username === "string" ? cs.username : "",
+          password: typeof cs.password === "string" ? cs.password : "",
+          calendarUrl: typeof cs.calendarUrl === "string" ? cs.calendarUrl : "",
+          calendarName:
+            typeof cs.calendarName === "string" ? cs.calendarName : "",
+          autoSync: cs.autoSync ?? true,
+          reminderMinutes:
+            typeof cs.reminderMinutes === "number"
+              ? cs.reminderMinutes
+              : def.reminderMinutes,
+          allDayReminderHour:
+            typeof cs.allDayReminderHour === "number"
+              ? cs.allDayReminderHour
+              : def.allDayReminderHour,
+          completedBehavior:
+            cs.completedBehavior === "remove" || cs.completedBehavior === "keep"
+              ? cs.completedBehavior
+              : "mark_done",
+          autoSyncColumnIds: Array.isArray(cs.autoSyncColumnIds)
+            ? cs.autoSyncColumnIds.filter(
+                (id): id is string => typeof id === "string"
+              )
+            : [],
+          autoSyncProjectIds: Array.isArray(cs.autoSyncProjectIds)
+            ? cs.autoSyncProjectIds.filter(
+                (id): id is string => typeof id === "string"
+              )
+            : [],
+          autoSyncExpiringMemos: Boolean(cs.autoSyncExpiringMemos),
+          lastSyncAt:
+            typeof cs.lastSyncAt === "string" ? cs.lastSyncAt : undefined,
+          lastSyncSummary:
+            typeof cs.lastSyncSummary === "string"
+              ? cs.lastSyncSummary
+              : undefined,
+          lastSyncError:
+            typeof cs.lastSyncError === "string" ? cs.lastSyncError : undefined,
+        };
+      })(),
     },
   };
 }

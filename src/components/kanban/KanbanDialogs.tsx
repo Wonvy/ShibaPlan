@@ -1,6 +1,7 @@
 import React, { useState } from "react";
-import { AlertTriangle, Calendar, SquarePen, X } from "lucide-react";
+import { AlertTriangle, Calendar, CalendarCheck2, Download, SquarePen, X } from "lucide-react";
 import { BoardColumn, TaskAttachment, TaskItem } from "../../types";
+import { exportEventsToIcs } from "../../lib/calendarSync";
 import { openPathInOs } from "../../lib/storage";
 import { useI18n } from "../../lib/i18n";
 import { Button } from "../ui/button";
@@ -146,6 +147,7 @@ export interface TaskEditFields {
   notes: string | undefined;
   dueDate: string | undefined;
   startTime: string | undefined;
+  syncToCalendar: boolean | undefined;
   imagePreview: string | undefined;
   attachments: TaskAttachment[] | undefined;
 }
@@ -170,6 +172,9 @@ export const TaskEditorDialog: React.FC<{
   const [editNotes, setEditNotes] = useState("");
   const [editDueDate, setEditDueDate] = useState("");
   const [editStartTime, setEditStartTime] = useState("");
+  const [editSyncToCalendar, setEditSyncToCalendar] = useState<
+    boolean | undefined
+  >(undefined);
   const [editImagePreview, setEditImagePreview] = useState<string | undefined>(
     undefined
   );
@@ -193,6 +198,7 @@ export const TaskEditorDialog: React.FC<{
       setEditNotes(isRedundant ? "" : cleanedNotes);
       setEditDueDate(task.dueDate ?? "");
       setEditStartTime(task.startTime ?? "");
+      setEditSyncToCalendar(task.syncToCalendar);
       setEditImagePreview(task.imagePreview);
       setEditAttachments(existingAtts);
     } else {
@@ -200,6 +206,7 @@ export const TaskEditorDialog: React.FC<{
       setEditNotes("");
       setEditDueDate("");
       setEditStartTime("");
+      setEditSyncToCalendar(undefined);
       setEditImagePreview(undefined);
       setEditAttachments([]);
     }
@@ -259,6 +266,7 @@ export const TaskEditorDialog: React.FC<{
       notes: editNotes.trim() || undefined,
       dueDate: editDueDate || undefined,
       startTime: editStartTime || undefined,
+      syncToCalendar: editDueDate ? editSyncToCalendar : undefined,
       imagePreview: editImagePreview,
       attachments: editAttachments.length > 0 ? editAttachments : undefined,
     };
@@ -445,6 +453,53 @@ export const TaskEditorDialog: React.FC<{
                 clearable
               />
             </div>
+
+            {editDueDate && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-surface/60 px-2.5 py-1.5">
+                <label className="flex items-center gap-2 text-xs text-foreground cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={editSyncToCalendar === true}
+                    onChange={(e) =>
+                      setEditSyncToCalendar(e.target.checked ? true : false)
+                    }
+                    className="h-3.5 w-3.5 accent-primary"
+                  />
+                  <CalendarCheck2 className="h-3.5 w-3.5 text-primary" />
+                  <span>同步此日程到系统日历</span>
+                </label>
+                <button
+                  type="button"
+                  disabled={!editTitle.trim()}
+                  onClick={() => {
+                    if (!editDueDate || !editTitle.trim()) return;
+                    void exportEventsToIcs({
+                      events: [
+                        {
+                          uid: `shibaplan-task-${task?.id ?? "draft"}`,
+                          summary: editTitle.trim(),
+                          description: editNotes.trim() || undefined,
+                          dueDate: editDueDate,
+                          startTime: editStartTime || undefined,
+                          durationMinutes: task?.estimatedMinutes || 60,
+                          reminderMinutes: 15,
+                          allDayReminderHour: 9,
+                          completed: task?.status === "done",
+                          sourceKind: "task",
+                        },
+                      ],
+                      filename: `${editDueDate}-${editTitle.trim().slice(0, 24)}.ics`,
+                      openAfter: true,
+                    });
+                  }}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-40"
+                  title="导出单条 .ics 文件并添加到系统日历"
+                >
+                  <Download className="h-3 w-3" />
+                  导出 .ics
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="flex items-center justify-end gap-2 pt-2">

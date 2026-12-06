@@ -66,6 +66,7 @@ export interface TaskItem {
   status: TaskStatus;
   dueDate?: string; // YYYY-MM-DD
   startTime?: string; // HH:mm
+  syncToCalendar?: boolean; // true=force sync, false=force exclude, undefined=follow rule
   imagePreview?: string;
   imagePath?: string;
   folderPath?: string;
@@ -193,6 +194,7 @@ export interface MemoItem {
   folderId?: string;
   expiresAt?: string; // YYYY-MM-DD
   renewDays?: number; // e.g. 30 | 90 | 365
+  syncToCalendar?: boolean; // true=force sync, false=force exclude, undefined=follow rule
   dailyDate?: string; // YYYY-MM-DD (for daily notes)
   pinned?: boolean;
   editorMode?: MemoEditorMode;
@@ -384,6 +386,30 @@ export interface InfoBoard {
   rowHeight?: number;
 }
 
+export type CalendarSyncProvider = "icloud" | "custom";
+
+export type CalendarSyncCompletedBehavior = "mark_done" | "remove" | "keep";
+
+export interface CalendarSyncConfig {
+  enabled: boolean;
+  provider: CalendarSyncProvider;
+  serverUrl: string;
+  username: string;
+  password: string;
+  calendarUrl: string;
+  calendarName: string;
+  autoSync: boolean;
+  reminderMinutes: number; // -1 = disabled, 0 = at time, >0 = minutes before
+  allDayReminderHour: number; // -1 = disabled, 0..23 = hour on the day
+  completedBehavior: CalendarSyncCompletedBehavior;
+  autoSyncColumnIds: string[];
+  autoSyncProjectIds: string[];
+  autoSyncExpiringMemos: boolean;
+  lastSyncAt?: string;
+  lastSyncSummary?: string;
+  lastSyncError?: string;
+}
+
 export interface AppSettings {
   customDataDir: string;
   shortcutLabel: string;
@@ -405,6 +431,7 @@ export interface AppSettings {
   projectDateMode?: ProjectDateMode;
   starredProjects?: string[];
   infoPush?: InfoPushServerConfig;
+  calendarSync?: CalendarSyncConfig;
 }
 
 export interface WorkspaceData {

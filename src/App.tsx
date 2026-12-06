@@ -42,6 +42,7 @@ import {
   scheduleSaveWorkspace,
 } from "./lib/storage";
 import { useInfoScheduler } from "./lib/useInfoScheduler";
+import { useCalendarSync } from "./lib/useCalendarSync";
 import { suggestTodayPlanWithAI } from "./lib/ai";
 import { applyAccentColor } from "./lib/theme";
 import { setLoggerCustomDataDir } from "./lib/logger";
@@ -277,6 +278,17 @@ const WorkspaceShell: React.FC = () => {
     scheduleSaveWorkspace(next);
   }, []);
 
+  const handleSilentUpdate = useCallback(
+    (updater: (prev: WorkspaceData) => WorkspaceData) => {
+      setWorkspace((prev) => {
+        const next = updater(prev);
+        scheduleSaveWorkspace(next);
+        return next;
+      });
+    },
+    []
+  );
+
   const handleUndo = useCallback(() => {
     if (undoStackRef.current.length === 0) return;
     const prevSnapshot = undoStackRef.current.pop()!;
@@ -353,6 +365,7 @@ const WorkspaceShell: React.FC = () => {
         workspace={workspace}
         loaded={loaded}
         onUpdate={handleUpdate}
+        onSilentUpdate={handleSilentUpdate}
         canUndo={historyMeta.canUndo}
         canRedo={historyMeta.canRedo}
         onUndo={handleUndo}
@@ -368,6 +381,7 @@ interface MainWorkspaceProps {
   workspace: WorkspaceData;
   loaded: boolean;
   onUpdate: (next: WorkspaceData) => void;
+  onSilentUpdate: (updater: (prev: WorkspaceData) => WorkspaceData) => void;
   canUndo: boolean;
   canRedo: boolean;
   onUndo: () => void;
@@ -380,6 +394,7 @@ const MainWorkspace: React.FC<MainWorkspaceProps> = ({
   workspace,
   loaded,
   onUpdate,
+  onSilentUpdate,
   canUndo,
   canRedo,
   onUndo,
@@ -421,6 +436,17 @@ const MainWorkspace: React.FC<MainWorkspaceProps> = ({
     pushServerStatus: infoPushServerStatus,
     applyPushServerConfig: applyInfoPushServerConfig,
   } = useInfoScheduler({ workspace, loaded, onUpdate, onNotify });
+  const {
+    calendarSyncConfigured,
+    calendarSyncedCount,
+    calendarSyncing,
+    syncCalendarNow,
+  } = useCalendarSync({
+    workspace,
+    loaded,
+    onUpdateWorkspaceSilent: onSilentUpdate,
+    onNotify,
+  });
   const [activeMemoId, setActiveMemoId] = useState<string | null>(null);
   const handleOpenMemo = useCallback((memoId?: string) => {
     if (memoId) setActiveMemoId(memoId);
@@ -433,6 +459,10 @@ const MainWorkspace: React.FC<MainWorkspaceProps> = ({
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>("appearance");
   const openProjectSettings = useCallback(() => {
     setSettingsTab("projects");
+    setSettingsOpen(true);
+  }, []);
+  const openCalendarSyncSettings = useCallback(() => {
+    setSettingsTab("calendar");
     setSettingsOpen(true);
   }, []);
   const [commandOpen, setCommandOpen] = useState(false);
@@ -1099,6 +1129,12 @@ const MainWorkspace: React.FC<MainWorkspaceProps> = ({
                   workspace={workspace}
                   onUpdate={onUpdate}
                   onOpenMemo={handleOpenMemo}
+                  calendarSyncConfigured={calendarSyncConfigured}
+                  calendarSyncedCount={calendarSyncedCount}
+                  calendarSyncing={calendarSyncing}
+                  onSyncCalendarNow={() => void syncCalendarNow()}
+                  onOpenCalendarSyncSettings={openCalendarSyncSettings}
+                  onNotify={onNotify}
                 />
               )}
             </Suspense>
@@ -1481,6 +1517,8 @@ const MainWorkspace: React.FC<MainWorkspaceProps> = ({
             onExportBackup={handleExportWorkspaceBackup}
             onImportBackup={handleImportWorkspaceBackup}
             onNotify={onNotify}
+            calendarSyncing={calendarSyncing}
+            onSyncCalendarNow={syncCalendarNow}
           />
         )}
       </Suspense>

@@ -1,0 +1,451 @@
+import {
+  BoardColumn,
+  CalendarSyncConfig,
+  MemoItem,
+  ProjectItem,
+  TaskItem,
+  WorkspaceData,
+} from "../types";
+import { createDefaultCalendarSyncConfig, isTauriRuntime } from "./storage";
+
+export const DEFAULT_ICLOUD_CALDAV_URL = "https://caldav.icloud.com";
+
+export interface CalDavCalendarInfo {
+  url: string;
+  displayName: string;
+  color?: string | null;
+  supportsVevent: boolean;
+}
+
+export interface CalDavDiscoveryResult {
+  principalUrl: string;
+  calendarHomeUrl: string;
+  calendars: CalDavCalendarInfo[];
+}
+
+export interface CalendarSyncEventInput {
+  uid: string;
+  summary: string;
+  description?: string;
+  dueDate: string; // YYYY-MM-DD
+  startTime?: string; // HH:mm
+  durationMinutes?: number;
+  reminderMinutes?: number;
+  allDayReminderHour?: number;
+  category?: string;
+  completed: boolean;
+  sourceKind: "task" | "memo";
+}
+
+export interface CalDavSyncResult {
+  ok: boolean;
+  createdOrUpdated: number;
+  deleted: number;
+  unchanged: number;
+  failed: number;
+  errors: string[];
+  syncedAt: string;
+}
+
+export function getCalendarSyncConfig(
+  workspace: WorkspaceData
+): CalendarSyncConfig {
+  return workspace.settings.calendarSync ?? createDefaultCalendarSyncConfig();
+}
+
+export function isCalendarSyncConfigured(config: CalendarSyncConfig): boolean {
+  return Boolean(
+    config.enabled &&
+      config.serverUrl.trim() &&
+      config.username.trim() &&
+      config.password &&
+      config.calendarUrl.trim()
+  );
+}
+
+/**
+ * Determine whether a task is selected for calendar sync (regardless of completedBehavior).
+ * Explicit task.syncToCalendar (true/false) overrides automatic rule filters.
+ */
+export function isTaskSelectedForCalendar(
+  task: TaskItem,
+  config: CalendarSyncConfig
+): boolean {
+  if (!task.dueDate) return false;
+  if (task.syncToCalendar === true) return true;
+  if (task.syncToCalendar === false) return false;
+  if (config.autoSyncColumnIds.includes(task.columnId)) return true;
+  if (task.projectId && config.autoSyncProjectIds.includes(task.projectId)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Determine whether a task will actively be pushed to system calendar (respecting completedBehavior).
+ */
+export function isTaskActivelySynced(
+  task: TaskItem,
+  config: CalendarSyncConfig
+): boolean {
+  if (!isTaskSelectedForCalendar(task, config)) return false;
+  if (task.status === "done" && config.completedBehavior === "remove") {
+    return false;
+  }
+  return true;
+}
+
+export function isMemoSelectedForCalendar(
+  memo: MemoItem,
+  config: CalendarSyncConfig
+): boolean {
+  if (!memo.expiresAt) return false;
+  if (memo.syncToCalendar === true) return true;
+  if (memo.syncToCalendar === false) return false;
+  return Boolean(config.autoSyncExpiringMemos);
+}
+
+export function buildTaskCalendarEvent(
+  task: TaskItem,
+  config: CalendarSyncConfig,
+  columnMap: Map<string, BoardColumn>,
+  projectMap: Map<string, ProjectItem>
+): CalendarSyncEventInput | null {
+  if (!task.dueDate) return null;
+  const col = columnMap.get(task.columnId);
+  const project = task.projectId ? projectMap.get(task.projectId) : undefined;
+  const isDone = task.status === "done";
+  const prefix =
+    isDone && config.completedBehavior === "mark_done" ? "✓ " : "";
+
+  const descLines: string[] = [];
+  if (project?.name) descLines.push(`项目：${project.name}`);
+  if (col?.title) descLines.push(`分组：${col.title}`);
+  if (task.notes?.trim()) {
+    if (descLines.length > 0) descLines.push("");
+    descLines.push(task.notes.trim());
+  }
+  descLines.push("");
+  descLines.push("来自 ShibaPlan");
+
+  return {
+    uid: `shibaplan-task-${task.id}`,
+    summary: `${prefix}${task.title}`,
+    description: descLines.join("\n"),
+    dueDate: task.dueDate,
+    startTime: task.startTime || undefined,
+    durationMinutes:
+      task.estimatedMinutes && task.estimatedMinutes > 0
+        ? task.estimatedMinutes
+        : 60,
+    reminderMinutes: config.reminderMinutes,
+    allDayReminderHour: config.allDayReminderHour,
+    category: project?.name || col?.title || "ShibaPlan",
+    completed: isDone,
+    sourceKind: "task",
+  };
+}
+
+export function buildMemoCalendarEvent(
+  memo: MemoItem,
+  config: CalendarSyncConfig
+): CalendarSyncEventInput | null {
+  if (!memo.expiresAt) return null;
+  const title = memo.title?.trim() || "未命名备忘";
+  const tagPrefix = memo.tag?.trim() ? `[${memo.tag.trim()}] ` : "";
+  const descLines: string[] = [];
+  if (memo.tag?.trim()) descLines.push(`分类：${memo.tag.trim()}`);
+  if (memo.renewDays) descLines.push(`续期周期：每 ${memo.renewDays} 天`);
+  const snippet = memo.content?.trim().slice(0, 300);
+  if (snippet) {
+    if (descLines.length > 0) descLines.push("");
+    descLines.push(snippet);
+  }
+  descLines.push("");
+  descLines.push("来自 ShibaPlan 到期备忘");
+
+  return {
+    uid: `shibaplan-memo-${memo.id}`,
+    summary: `[到期] ${tagPrefix}${title}`,
+    description: descLines.join("\n"),
+    dueDate: memo.expiresAt,
+    reminderMinutes: config.reminderMinutes,
+    allDayReminderHour: config.allDayReminderHour,
+    category: memo.tag?.trim() || "ShibaPlan 到期提醒",
+    completed: false,
+    sourceKind: "memo",
+  };
+}
+
+export function collectCalendarSyncEvents(
+  workspace: WorkspaceData
+): CalendarSyncEventInput[] {
+  const config = getCalendarSyncConfig(workspace);
+  const columnMap = new Map<string, BoardColumn>();
+  workspace.columns.forEach((c) => columnMap.set(c.id, c));
+  const projectMap = new Map<string, ProjectItem>();
+  workspace.projects.forEach((p) => projectMap.set(p.id, p));
+
+  const events: CalendarSyncEventInput[] = [];
+
+  for (const task of workspace.tasks) {
+    if (!isTaskActivelySynced(task, config)) continue;
+    const ev = buildTaskCalendarEvent(task, config, columnMap, projectMap);
+    if (ev) events.push(ev);
+  }
+
+  for (const memo of workspace.memos ?? []) {
+    if (!isMemoSelectedForCalendar(memo, config)) continue;
+    const ev = buildMemoCalendarEvent(memo, config);
+    if (ev) events.push(ev);
+  }
+
+  // Deterministic order for stable change fingerprinting
+  events.sort((a, b) => a.uid.localeCompare(b.uid));
+  return events;
+}
+
+export function computeCalendarSyncFingerprint(
+  config: CalendarSyncConfig,
+  events: CalendarSyncEventInput[]
+): string {
+  return JSON.stringify({
+    calendarUrl: config.calendarUrl.trim(),
+    events,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Frontend RFC 5545 .ics builder (for single/batch export & mobile browser)
+// ---------------------------------------------------------------------------
+
+function escapeIcsText(text: string): string {
+  return text
+    .replace(/\\/g, "\\\\")
+    .replace(/;/g, "\\;")
+    .replace(/,/g, "\\,")
+    .replace(/\r/g, "")
+    .replace(/\n/g, "\\n");
+}
+
+function foldIcsLine(line: string): string {
+  const encoder = new TextEncoder();
+  if (encoder.encode(line).length <= 75) return line;
+  let result = "";
+  let currentBytes = 0;
+  for (const ch of line) {
+    const chBytes = encoder.encode(ch).length;
+    if (currentBytes + chBytes > 75) {
+      result += "\r\n ";
+      currentBytes = 1;
+    }
+    result += ch;
+    currentBytes += chBytes;
+  }
+  return result;
+}
+
+function formatUtcStamp(d: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return (
+    `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}` +
+    `T${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}Z`
+  );
+}
+
+function addOneDayDateKey(dateKey: string): string {
+  const [y, m, d] = dateKey.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, (m || 1) - 1, (d || 1) + 1));
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${dt.getUTCFullYear()}${pad(dt.getUTCMonth() + 1)}${pad(dt.getUTCDate())}`;
+}
+
+export function buildIcsCalendarDocument(
+  events: CalendarSyncEventInput[],
+  calendarName = "ShibaPlan"
+): string {
+  const lines: string[] = [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "PRODID:-//ShibaPlan//CalendarSync 1.0//EN",
+    "CALSCALE:GREGORIAN",
+    `X-WR-CALNAME:${escapeIcsText(calendarName)}`,
+  ];
+  const dtstamp = formatUtcStamp(new Date());
+
+  for (const ev of events) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(ev.dueDate)) continue;
+    lines.push("BEGIN:VEVENT");
+    lines.push(`UID:${escapeIcsText(ev.uid)}`);
+    lines.push(`DTSTAMP:${dtstamp}`);
+    lines.push(`SUMMARY:${escapeIcsText(ev.summary)}`);
+
+    let hasTimed = false;
+    if (ev.startTime && /^\d{1,2}:\d{2}/.test(ev.startTime.trim())) {
+      const [y, m, d] = ev.dueDate.split("-").map(Number);
+      const [hh, mm] = ev.startTime.trim().split(":").map(Number);
+      const startLocal = new Date(y, m - 1, d, hh || 0, mm || 0, 0);
+      if (!Number.isNaN(startLocal.getTime())) {
+        const durMins = Math.min(
+          24 * 60,
+          Math.max(15, ev.durationMinutes || 60)
+        );
+        const endLocal = new Date(startLocal.getTime() + durMins * 60 * 1000);
+        lines.push(`DTSTART:${formatUtcStamp(startLocal)}`);
+        lines.push(`DTEND:${formatUtcStamp(endLocal)}`);
+        hasTimed = true;
+      }
+    }
+
+    if (!hasTimed) {
+      const compact = ev.dueDate.replace(/-/g, "");
+      lines.push(`DTSTART;VALUE=DATE:${compact}`);
+      lines.push(`DTEND;VALUE=DATE:${addOneDayDateKey(ev.dueDate)}`);
+    }
+
+    if (ev.description?.trim()) {
+      lines.push(`DESCRIPTION:${escapeIcsText(ev.description.trim())}`);
+    }
+    if (ev.category?.trim()) {
+      lines.push(`CATEGORIES:${escapeIcsText(ev.category.trim())}`);
+    }
+    lines.push("STATUS:CONFIRMED");
+
+    if (hasTimed && typeof ev.reminderMinutes === "number" && ev.reminderMinutes >= 0) {
+      lines.push("BEGIN:VALARM");
+      lines.push("ACTION:DISPLAY");
+      lines.push(
+        ev.reminderMinutes === 0
+          ? "TRIGGER:PT0M"
+          : `TRIGGER:-PT${ev.reminderMinutes}M`
+      );
+      lines.push(`DESCRIPTION:${escapeIcsText(ev.summary)}`);
+      lines.push("END:VALARM");
+    } else if (
+      !hasTimed &&
+      typeof ev.allDayReminderHour === "number" &&
+      ev.allDayReminderHour >= 0 &&
+      ev.allDayReminderHour <= 23
+    ) {
+      lines.push("BEGIN:VALARM");
+      lines.push("ACTION:DISPLAY");
+      lines.push(`TRIGGER:PT${ev.allDayReminderHour}H`);
+      lines.push(`DESCRIPTION:${escapeIcsText(ev.summary)}`);
+      lines.push("END:VALARM");
+    }
+
+    lines.push("END:VEVENT");
+  }
+
+  lines.push("END:VCALENDAR");
+  return lines.map(foldIcsLine).join("\r\n") + "\r\n";
+}
+
+// ---------------------------------------------------------------------------
+// Tauri IPC wrappers & ICS export helper
+// ---------------------------------------------------------------------------
+
+export async function listCalDavCalendars(
+  serverUrl: string,
+  username: string,
+  password: string
+): Promise<CalDavDiscoveryResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("请在 ShibaPlan 桌面端配置 CalDAV 同步");
+  }
+  const { invoke } = await import("@tauri-apps/api/core");
+  return await invoke<CalDavDiscoveryResult>("caldav_list_calendars", {
+    serverUrl,
+    username,
+    password,
+  });
+}
+
+export async function createCalDavCalendar(params: {
+  serverUrl: string;
+  username: string;
+  password: string;
+  calendarHomeUrl?: string;
+  name: string;
+  color?: string;
+}): Promise<CalDavCalendarInfo> {
+  if (!isTauriRuntime()) {
+    throw new Error("请在 ShibaPlan 桌面端创建日历");
+  }
+  const { invoke } = await import("@tauri-apps/api/core");
+  return await invoke<CalDavCalendarInfo>("caldav_create_calendar", {
+    serverUrl: params.serverUrl,
+    username: params.username,
+    password: params.password,
+    calendarHomeUrl: params.calendarHomeUrl ?? null,
+    name: params.name,
+    color: params.color ?? null,
+  });
+}
+
+export async function syncCalDavEvents(params: {
+  username: string;
+  password: string;
+  calendarUrl: string;
+  events: CalendarSyncEventInput[];
+  forceFull?: boolean;
+  customDataDir?: string;
+}): Promise<CalDavSyncResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("CalDAV 同步仅在桌面端运行");
+  }
+  const { invoke } = await import("@tauri-apps/api/core");
+  return await invoke<CalDavSyncResult>("caldav_sync_events", {
+    username: params.username,
+    password: params.password,
+    calendarUrl: params.calendarUrl,
+    events: params.events,
+    forceFull: Boolean(params.forceFull),
+    customDir: params.customDataDir?.trim() || null,
+  });
+}
+
+export function formatSyncResultSummary(res: CalDavSyncResult): string {
+  const parts: string[] = [];
+  if (res.createdOrUpdated > 0) parts.push(`更新 ${res.createdOrUpdated}`);
+  if (res.deleted > 0) parts.push(`移除 ${res.deleted}`);
+  if (res.unchanged > 0) parts.push(`无变化 ${res.unchanged}`);
+  if (res.failed > 0) parts.push(`失败 ${res.failed}`);
+  return parts.length > 0 ? parts.join(" · ") : "已同步（无待同步日程）";
+}
+
+export async function exportEventsToIcs(params: {
+  events: CalendarSyncEventInput[];
+  filename: string;
+  calendarName?: string;
+  openAfter?: boolean;
+  customDataDir?: string;
+}): Promise<string> {
+  const icsContent = buildIcsCalendarDocument(
+    params.events,
+    params.calendarName || "ShibaPlan"
+  );
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<string>("export_calendar_ics", {
+      icsContent,
+      filename: params.filename,
+      openAfter: params.openAfter ?? true,
+      customDir: params.customDataDir?.trim() || null,
+    });
+  }
+
+  // Web / LAN mobile browser fallback: trigger direct .ics download (iOS Safari opens Apple Calendar import)
+  const blob = new Blob([icsContent], { type: "text/calendar;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = params.filename.endsWith(".ics")
+    ? params.filename
+    : `${params.filename}.ics`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+  return a.download;
+}
