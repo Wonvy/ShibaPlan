@@ -1,22 +1,32 @@
 import React from "react";
 import {
   Calendar,
+  CalendarClock,
   Check,
+  CheckSquare,
+  Clock,
   Columns3,
   Copy,
+  FileText,
+  Image as ImageIcon,
   Kanban,
   LayoutGrid,
   Link2,
   Maximize2,
+  Merge,
   Minimize2,
   Pencil,
+  Pin,
   Play,
   Plus,
   RotateCcw,
+  Rows3,
   Scan,
+  SeparatorHorizontal,
   Star,
   Trash2,
   Waves,
+  X,
 } from "lucide-react";
 import {
   BoardColumn,
@@ -42,10 +52,15 @@ export interface AreaContextMenuProps {
   menu: AreaMenuState;
   /** Resolved task for `kind: "card"` menus (null if it no longer exists). */
   ctxTask: TaskItem | null;
+  /** Resolved column for `kind: "card"` or `kind: "column"` menus. */
+  ctxColumn: BoardColumn | null;
   layoutMode: "row" | "canvas";
+  globalMinimalMode: boolean;
+  selectedCount: number;
+  isCtxTaskSelected: boolean;
   close: () => void;
   // card actions
-  startRenameTask: (task: TaskItem) => void;
+  startRenameTask: (task: TaskItem, colId: string) => void;
   openTaskEditor: (task: TaskItem) => void;
   startFocus: (task: TaskItem) => void;
   toggleStar: (task: TaskItem) => void;
@@ -57,12 +72,24 @@ export interface AreaContextMenuProps {
   duplicateTask: (task: TaskItem) => void;
   moveTaskToRiver: (task: TaskItem) => void;
   requestDeleteTask: (task: TaskItem) => void;
+  toggleSelectTask: (task: TaskItem) => void;
+  mergeSelectedTasksIntoOne: () => void;
+  groupSelectedTasks: () => void;
+  clearSelection: () => void;
+  insertDividerAboveTask: (task: TaskItem) => void;
+  moveTaskToGroup: (task: TaskItem, groupId: string | undefined) => void;
   // column actions
   startAddTask: (colId: string) => void;
+  addColumnGroup: (colId: string) => void;
+  toggleColumnMinimal: (colId: string) => void;
+  toggleColumnWeekTab: (colId: string) => void;
+  toggleColumnPin: (colId: string) => void;
   toggleColumnCollapse: (colId: string) => void;
   openColumnDisplayMenu: (colId: string, x: number, y: number) => void;
   // board actions
+  hasScheduleColumn: boolean;
   startCreateColumn: () => void;
+  addScheduleColumn: () => void;
   toggleLayoutMode: () => void;
   setAllColumnsCollapsed: (collapsed: boolean) => void;
   tidyCanvasLayout: () => void;
@@ -73,7 +100,11 @@ export interface AreaContextMenuProps {
 export const AreaContextMenu: React.FC<AreaContextMenuProps> = ({
   menu,
   ctxTask,
+  ctxColumn,
   layoutMode,
+  globalMinimalMode,
+  selectedCount,
+  isCtxTaskSelected,
   close,
   startRenameTask,
   openTaskEditor,
@@ -84,10 +115,22 @@ export const AreaContextMenu: React.FC<AreaContextMenuProps> = ({
   duplicateTask,
   moveTaskToRiver,
   requestDeleteTask,
+  toggleSelectTask,
+  mergeSelectedTasksIntoOne,
+  groupSelectedTasks,
+  clearSelection,
+  insertDividerAboveTask,
+  moveTaskToGroup,
   startAddTask,
+  addColumnGroup,
+  toggleColumnMinimal,
+  toggleColumnWeekTab,
+  toggleColumnPin,
   toggleColumnCollapse,
   openColumnDisplayMenu,
+  hasScheduleColumn,
   startCreateColumn,
+  addScheduleColumn,
   toggleLayoutMode,
   setAllColumnsCollapsed,
   tidyCanvasLayout,
@@ -107,8 +150,51 @@ export const AreaContextMenu: React.FC<AreaContextMenuProps> = ({
           if (!ctxTask) return null;
           const isDone = ctxTask.status === "done";
           const linkUrl = menu.linkUrl;
+          const colGroups = ctxColumn?.groups ?? [];
           return (
             <>
+              {selectedCount >= 2 && isCtxTaskSelected && (
+                <>
+                  <div className="px-2 py-1 text-[11px] font-medium text-primary">
+                    已选 {selectedCount} 张卡片
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      mergeSelectedTasksIntoOne();
+                      close();
+                    }}
+                    className={itemCls}
+                  >
+                    <Merge className="h-3.5 w-3.5 text-primary" />
+                    <span>{t("kanban.mergeToCard")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      groupSelectedTasks();
+                      close();
+                    }}
+                    className={itemCls}
+                  >
+                    <SeparatorHorizontal className="h-3.5 w-3.5 text-primary" />
+                    <span>{t("kanban.groupSelected")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      clearSelection();
+                      close();
+                    }}
+                    className={itemCls}
+                  >
+                    <X className="h-3.5 w-3.5 text-zinc-400" />
+                    <span>取消选择</span>
+                  </button>
+                  <div className="my-1 border-t border-white/[0.06]" />
+                </>
+              )}
+
               {linkUrl && (
                 <button
                   type="button"
@@ -126,7 +212,7 @@ export const AreaContextMenu: React.FC<AreaContextMenuProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  startRenameTask(ctxTask);
+                  startRenameTask(ctxTask, menu.colId);
                   close();
                 }}
                 className={itemCls}
@@ -242,6 +328,76 @@ export const AreaContextMenu: React.FC<AreaContextMenuProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  toggleSelectTask(ctxTask);
+                  close();
+                }}
+                className={itemCls}
+              >
+                <CheckSquare className="h-3.5 w-3.5 text-zinc-400" />
+                <span>{isCtxTaskSelected ? "取消选中此卡片" : "多选此卡片"}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  insertDividerAboveTask(ctxTask);
+                  close();
+                }}
+                className={itemCls}
+              >
+                <SeparatorHorizontal className="h-3.5 w-3.5 text-zinc-400" />
+                <span>{t("kanban.insertDividerAbove")}</span>
+              </button>
+
+              {colGroups.length > 0 && (
+                <div className="px-2 py-1">
+                  <div className="mb-1 text-[10px] text-muted-foreground">
+                    {t("kanban.moveToGroup")}
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        moveTaskToGroup(ctxTask, undefined);
+                        close();
+                      }}
+                      className={`rounded border px-1.5 py-0.5 text-[11px] transition-colors ${
+                        !ctxTask.groupId
+                          ? "border-primary/50 bg-primary/15 text-primary"
+                          : "border-border/60 bg-secondary/45 text-muted-foreground hover:bg-accent hover:text-foreground"
+                      }`}
+                    >
+                      {t("kanban.ungrouped")}
+                    </button>
+                    {colGroups.map((grp, idx) => {
+                      const active = ctxTask.groupId === grp.id;
+                      return (
+                        <button
+                          key={grp.id}
+                          type="button"
+                          onClick={() => {
+                            moveTaskToGroup(ctxTask, grp.id);
+                            close();
+                          }}
+                          className={`max-w-[110px] truncate rounded border px-1.5 py-0.5 text-[11px] transition-colors ${
+                            active
+                              ? "border-primary/50 bg-primary/15 text-primary"
+                              : "border-border/60 bg-secondary/45 text-muted-foreground hover:bg-accent hover:text-foreground"
+                          }`}
+                        >
+                          {grp.title || `分组 ${idx + 1}`}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="my-1 border-t border-white/[0.06]" />
+
+              <button
+                type="button"
+                onClick={() => {
                   duplicateTask(ctxTask);
                   close();
                 }}
@@ -294,6 +450,75 @@ export const AreaContextMenu: React.FC<AreaContextMenuProps> = ({
             <span>{t("kanban.addCard")}</span>
           </button>
 
+          {ctxColumn?.kind === "schedule" ? (
+            <button
+              type="button"
+              onClick={() => {
+                toggleColumnWeekTab(menu.colId);
+                close();
+              }}
+              className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs text-popover-foreground transition-colors hover:bg-accent"
+            >
+              <span className="flex items-center gap-2">
+                <CalendarClock className="h-3.5 w-3.5 text-zinc-400" />
+                <span>{t("kanban.ctxShowWeekTab")}</span>
+              </span>
+              {(ctxColumn.display?.showWeekTab ?? true) && (
+                <Check className="h-3.5 w-3.5 text-shiba-400" />
+              )}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                addColumnGroup(menu.colId);
+                close();
+              }}
+              className={itemCls}
+            >
+              <SeparatorHorizontal className="h-3.5 w-3.5 text-zinc-400" />
+              <span>{t("kanban.ctxAddGroup")}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              toggleColumnMinimal(menu.colId);
+              close();
+            }}
+            className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs text-popover-foreground transition-colors hover:bg-accent"
+          >
+            <span className="flex items-center gap-2">
+              <Rows3 className="h-3.5 w-3.5 text-zinc-400" />
+              <span>{t("kanban.ctxMinimalMode")}</span>
+            </span>
+            {(ctxColumn?.display?.minimal ?? globalMinimalMode) && (
+              <Check className="h-3.5 w-3.5 text-shiba-400" />
+            )}
+          </button>
+
+          <div className="my-1 border-t border-white/[0.06]" />
+
+          <button
+            type="button"
+            onClick={() => {
+              toggleColumnPin(menu.colId);
+              close();
+            }}
+            className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs text-popover-foreground transition-colors hover:bg-accent"
+          >
+            <span className="flex items-center gap-2">
+              <Pin className="h-3.5 w-3.5 text-zinc-400" />
+              <span>
+                {ctxColumn?.pinned
+                  ? t("kanban.ctxUnpinColumn")
+                  : t("kanban.ctxPinColumn")}
+              </span>
+            </span>
+            {ctxColumn?.pinned && <Check className="h-3.5 w-3.5 text-shiba-400" />}
+          </button>
+
           <button
             type="button"
             onClick={() => {
@@ -333,6 +558,20 @@ export const AreaContextMenu: React.FC<AreaContextMenuProps> = ({
             <Plus className="h-3.5 w-3.5 text-zinc-400" />
             <span>{t("kanban.newColumn")}</span>
           </button>
+
+          {!hasScheduleColumn && (
+            <button
+              type="button"
+              onClick={() => {
+                addScheduleColumn();
+                close();
+              }}
+              className={itemCls}
+            >
+              <CalendarClock className="h-3.5 w-3.5 text-primary" />
+              <span>{t("kanban.addScheduleColumn")}</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -430,37 +669,92 @@ export const ColumnContextMenu: React.FC<{
   column: BoardColumn;
   x: number;
   y: number;
+  globalMinimalMode: boolean;
   toggleColumnDisplay: (colId: string, key: keyof ColumnDisplayOptions) => void;
+  toggleColumnPin: (colId: string) => void;
+  toggleColumnCollapse: (colId: string) => void;
+  addColumnGroup: (colId: string) => void;
   startRename: (col: BoardColumn) => void;
   resetColumnWidth: (colId: string) => void;
+  requestDeleteColumn: (col: BoardColumn) => void;
   close: () => void;
-}> = ({ column, x, y, toggleColumnDisplay, startRename, resetColumnWidth, close }) => {
+}> = ({
+  column,
+  x,
+  y,
+  globalMinimalMode,
+  toggleColumnDisplay,
+  toggleColumnPin,
+  toggleColumnCollapse,
+  addColumnGroup,
+  startRename,
+  resetColumnWidth,
+  requestDeleteColumn,
+  close,
+}) => {
   const { t } = useI18n();
   const displayItems: {
     key: keyof ColumnDisplayOptions;
     label: string;
+    icon: React.ReactNode;
   }[] = [
-    { key: "showEffort", label: t("kanban.ctxShowEffort") },
-    { key: "showDate", label: t("kanban.ctxShowDate") },
-    { key: "showNotes", label: t("kanban.ctxShowNotes") },
-    { key: "showImage", label: t("kanban.ctxShowImage") },
+    ...(column.kind === "schedule"
+      ? [
+          {
+            key: "showWeekTab" as const,
+            label: t("kanban.ctxShowWeekTab"),
+            icon: <CalendarClock className="h-3.5 w-3.5 text-muted-foreground" />,
+          },
+        ]
+      : []),
+    {
+      key: "minimal",
+      label: t("kanban.ctxMinimalMode"),
+      icon: <Rows3 className="h-3.5 w-3.5 text-muted-foreground" />,
+    },
+    {
+      key: "showEffort",
+      label: t("kanban.ctxShowEffort"),
+      icon: <Clock className="h-3.5 w-3.5 text-muted-foreground" />,
+    },
+    {
+      key: "showDate",
+      label: t("kanban.ctxShowDate"),
+      icon: <Calendar className="h-3.5 w-3.5 text-muted-foreground" />,
+    },
+    {
+      key: "showNotes",
+      label: t("kanban.ctxShowNotes"),
+      icon: <FileText className="h-3.5 w-3.5 text-muted-foreground" />,
+    },
+    {
+      key: "showImage",
+      label: t("kanban.ctxShowImage"),
+      icon: <ImageIcon className="h-3.5 w-3.5 text-muted-foreground" />,
+    },
   ];
   return (
     <div
       style={{ left: x, top: y }}
       onClick={(e) => e.stopPropagation()}
-      className="fixed z-50 w-44 rounded-lg border border-border bg-popover p-1 shadow-popover-soft"
+      className="fixed z-50 w-48 rounded-lg border border-border bg-popover p-1 shadow-popover-soft"
     >
       {displayItems.map((item) => {
-        const checked = column.display?.[item.key] ?? true;
+        const checked =
+          item.key === "minimal"
+            ? column.display?.minimal ?? globalMinimalMode
+            : column.display?.[item.key] ?? true;
         return (
           <button
             key={item.key}
             type="button"
             onClick={() => toggleColumnDisplay(column.id, item.key)}
-            className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs text-zinc-200 transition hover:bg-white/[0.07]"
+            className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-xs text-popover-foreground transition hover:bg-accent"
           >
-            <span>{item.label}</span>
+            <span className="flex items-center gap-2">
+              {item.icon}
+              <span>{item.label}</span>
+            </span>
             {checked && <Check className="h-3.5 w-3.5 text-shiba-400" />}
           </button>
         );
@@ -471,13 +765,67 @@ export const ColumnContextMenu: React.FC<{
       <button
         type="button"
         onClick={() => {
-          startRename(column);
+          toggleColumnPin(column.id);
           close();
         }}
-        className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-xs text-zinc-300 transition hover:bg-white/[0.07]"
+        className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-xs text-popover-foreground transition hover:bg-accent"
       >
-        {t("kanban.ctxRename")}
+        <span className="flex items-center gap-2">
+          <Pin
+            className={`h-3.5 w-3.5 ${
+              column.pinned ? "fill-current text-primary" : "text-muted-foreground"
+            }`}
+          />
+          <span>
+            {column.pinned ? t("kanban.ctxUnpinColumn") : t("kanban.ctxPinColumn")}
+          </span>
+        </span>
+        {column.pinned && <Check className="h-3.5 w-3.5 text-shiba-400" />}
       </button>
+
+      <button
+        type="button"
+        onClick={() => {
+          toggleColumnCollapse(column.id);
+          close();
+        }}
+        className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-popover-foreground transition hover:bg-accent"
+      >
+        {column.collapsed ? (
+          <Maximize2 className="h-3.5 w-3.5 text-muted-foreground" />
+        ) : (
+          <Minimize2 className="h-3.5 w-3.5 text-muted-foreground" />
+        )}
+        <span>{column.collapsed ? "展开看板列" : "折叠为文件夹"}</span>
+      </button>
+
+      {column.kind !== "schedule" && (
+        <button
+          type="button"
+          onClick={() => {
+            addColumnGroup(column.id);
+            close();
+          }}
+          className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-popover-foreground transition hover:bg-accent"
+        >
+          <SeparatorHorizontal className="h-3.5 w-3.5 text-muted-foreground" />
+          <span>{t("kanban.ctxAddGroup")}</span>
+        </button>
+      )}
+
+      {column.kind !== "schedule" && (
+        <button
+          type="button"
+          onClick={() => {
+            startRename(column);
+            close();
+          }}
+          className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-popover-foreground transition hover:bg-accent"
+        >
+          <Pencil className="h-3.5 w-3.5 text-muted-foreground" />
+          <span>{t("kanban.ctxRename")}</span>
+        </button>
+      )}
 
       <button
         type="button"
@@ -485,9 +833,24 @@ export const ColumnContextMenu: React.FC<{
           resetColumnWidth(column.id);
           close();
         }}
-        className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-xs text-zinc-300 transition hover:bg-white/[0.07]"
+        className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-popover-foreground transition hover:bg-accent"
       >
-        {t("kanban.ctxResetWidth")}
+        <RotateCcw className="h-3.5 w-3.5 text-muted-foreground" />
+        <span>{t("kanban.ctxResetWidth")}</span>
+      </button>
+
+      <div className="my-1 border-t border-white/[0.06]" />
+
+      <button
+        type="button"
+        onClick={() => {
+          requestDeleteColumn(column);
+          close();
+        }}
+        className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-rose-400 transition hover:bg-rose-500/10"
+      >
+        <Trash2 className="h-3.5 w-3.5" />
+        <span>{t("kanban.deleteColumn")}</span>
       </button>
     </div>
   );

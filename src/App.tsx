@@ -107,7 +107,36 @@ const SettingsDialog = lazy(() =>
 
 type TopView = "projects" | "kanban" | "calendar" | "memos" | "info";
 
+const DEFAULT_TOP_VIEWS: TopView[] = [
+  "projects",
+  "kanban",
+  "calendar",
+  "memos",
+  "info",
+];
+
 const ACTIVE_VIEW_STORAGE_KEY = "shibaplan_active_view";
+const NAV_ORDER_STORAGE_KEY = "shibaplan_nav_order";
+
+function loadInitialNavOrder(): TopView[] {
+  if (typeof window === "undefined") return DEFAULT_TOP_VIEWS;
+  try {
+    const raw = window.localStorage.getItem(NAV_ORDER_STORAGE_KEY);
+    if (!raw) return DEFAULT_TOP_VIEWS;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return DEFAULT_TOP_VIEWS;
+    const valid = parsed.filter((id): id is TopView =>
+      DEFAULT_TOP_VIEWS.includes(id as TopView)
+    );
+    const unique = Array.from(new Set(valid));
+    for (const def of DEFAULT_TOP_VIEWS) {
+      if (!unique.includes(def)) unique.push(def);
+    }
+    return unique;
+  } catch {
+    return DEFAULT_TOP_VIEWS;
+  }
+}
 
 function loadInitialTopView(): TopView {
   if (typeof window === "undefined") return "kanban";
@@ -280,6 +309,15 @@ const WorkspaceShell: React.FC = () => {
     notify("已重做操作");
   }, [notify]);
 
+  // Disable default browser context menu across all pages (custom app menus still work)
+  useEffect(() => {
+    const onContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener("contextmenu", onContextMenu);
+    return () => window.removeEventListener("contextmenu", onContextMenu);
+  }, []);
+
   const handleChangeLocale = (code: string) => {
     handleUpdate({
       ...workspace,
@@ -352,6 +390,20 @@ const MainWorkspace: React.FC<MainWorkspaceProps> = ({
   const { t, locale } = useI18n();
 
   const [view, setView] = useState<TopView>(loadInitialTopView);
+  const [navOrder, setNavOrder] = useState<TopView[]>(loadInitialNavOrder);
+  const [dragNavId, setDragNavId] = useState<TopView | null>(null);
+  const [dragOverNav, setDragOverNav] = useState<{
+    id: TopView;
+    side: "left" | "right";
+  } | null>(null);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(NAV_ORDER_STORAGE_KEY, JSON.stringify(navOrder));
+    } catch {
+      // ignore
+    }
+  }, [navOrder]);
 
   useEffect(() => {
     try {
@@ -726,29 +778,104 @@ const MainWorkspace: React.FC<MainWorkspaceProps> = ({
           </span>
         </div>
 
-        {/* Center: Prominent Primary Navigation (项目 / 看板 / 时间, 14px) */}
+        {/* Center: Prominent Primary Navigation (Draggable to reorder) */}
         <nav className="flex h-full items-center justify-self-center gap-1 sm:gap-2">
-          {(
-            [
-              { id: "projects", label: "项目" },
-              { id: "kanban", label: t("nav.kanban") },
-              { id: "calendar", label: t("nav.calendar") },
-              { id: "memos", label: t("nav.memos") },
-              { id: "info", label: t("nav.info") },
-            ] as const
-          ).map((tab) => {
+          {navOrder.map((tabId) => {
+            const labelMap: Record<TopView, string> = {
+              projects: "项目",
+              kanban: t("nav.kanban"),
+              calendar: t("nav.calendar"),
+              memos: t("nav.memos"),
+              info: t("nav.info"),
+            };
+            const tab = { id: tabId, label: labelMap[tabId] };
             const active = view === tab.id;
+            const isDragging = dragNavId === tab.id;
+            const insertLeft =
+              dragOverNav?.id === tab.id &&
+              dragOverNav.side === "left" &&
+              dragNavId !== tab.id;
+            const insertRight =
+              dragOverNav?.id === tab.id &&
+              dragOverNav.side === "right" &&
+              dragNavId !== tab.id;
             return (
               <button
                 key={tab.id}
                 type="button"
+                draggable
+                onDragStart={(e) => {
+                  e.dataTransfer.setData("application/x-shibaplan-nav", tab.id);
+                  e.dataTransfer.setData("text/plain", tab.id);
+                  e.dataTransfer.effectAllowed = "move";
+                  setDragNavId(tab.id);
+                }}
+                onDragOver={(e) => {
+                  if (
+                    !dragNavId &&
+                    !e.dataTransfer.types.includes("application/x-shibaplan-nav")
+                  ) {
+                    return;
+                  }
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = "move";
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const side: "left" | "right" =
+                    e.clientX > rect.left + rect.width / 2 ? "right" : "left";
+                  setDragOverNav((prev) =>
+                    prev && prev.id === tab.id && prev.side === side
+                      ? prev
+                      : { id: tab.id, side }
+                  );
+                }}
+                onDragLeave={(e) => {
+                  const related = e.relatedTarget as Node | null;
+                  if (related && e.currentTarget.contains(related)) return;
+                  setDragOverNav((prev) => (prev?.id === tab.id ? null : prev));
+                }}
+                onDrop={(e) => {
+                  const sourceId = (dragNavId ||
+                    e.dataTransfer.getData("application/x-shibaplan-nav")) as
+                    | TopView
+                    | "";
+                  setDragNavId(null);
+                  setDragOverNav(null);
+                  if (!sourceId || sourceId === tab.id) return;
+                  e.preventDefault();
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const side: "left" | "right" =
+                    e.clientX > rect.left + rect.width / 2 ? "right" : "left";
+                  setNavOrder((prev) => {
+                    const remaining = prev.filter((id) => id !== sourceId);
+                    const targetIdx = remaining.indexOf(tab.id);
+                    if (targetIdx < 0) return prev;
+                    const insertAt = side === "right" ? targetIdx + 1 : targetIdx;
+                    return [
+                      ...remaining.slice(0, insertAt),
+                      sourceId,
+                      ...remaining.slice(insertAt),
+                    ];
+                  });
+                }}
+                onDragEnd={() => {
+                  setDragNavId(null);
+                  setDragOverNav(null);
+                }}
                 onClick={() => startTransition(() => setView(tab.id))}
-                className={`relative flex h-full items-center gap-1.5 px-3 text-[14px] tracking-[-0.01em] transition-colors ${
+                className={`relative flex h-full items-center gap-1.5 px-3 text-[14px] tracking-[-0.01em] transition-colors select-none ${
+                  isDragging ? "opacity-40" : ""
+                } ${
                   active
                     ? "font-semibold text-foreground"
                     : "font-medium text-muted-foreground hover:text-foreground"
                 }`}
               >
+                {insertLeft && (
+                  <span className="pointer-events-none absolute bottom-2 left-0 top-2 w-0.5 rounded-full bg-primary/90" />
+                )}
+                {insertRight && (
+                  <span className="pointer-events-none absolute bottom-2 right-0 top-2 w-0.5 rounded-full bg-primary/90" />
+                )}
                 <span>{tab.label}</span>
                 {tab.id === "memos" && urgentMemoCount > 0 && (
                   <span

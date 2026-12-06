@@ -310,15 +310,26 @@ export const TaskEditorDialog: React.FC<{
         </DialogHeader>
 
         <form onSubmit={handleSubmit} className="mt-4 space-y-3.5">
-          <Input
-            autoFocus
-            type="text"
-            value={editTitle}
-            onChange={(e) => setEditTitle(e.target.value)}
-            onFocus={(e) => e.currentTarget.select()}
-            placeholder={t("kanban.taskTitlePlaceholder")}
-            className="h-9 text-sm"
-          />
+          {editTitle.includes("\n") ? (
+            <Textarea
+              autoFocus
+              rows={Math.min(8, Math.max(2, editTitle.split("\n").length))}
+              value={editTitle}
+              onChange={(e) => setEditTitle(e.target.value)}
+              placeholder={t("kanban.taskTitlePlaceholder")}
+              className="text-sm leading-snug"
+            />
+          ) : (
+            <Input
+              autoFocus
+              type="text"
+              value={editTitle}
+              onChange={(e) => setEditTitle(e.target.value)}
+              onFocus={(e) => e.currentTarget.select()}
+              placeholder={t("kanban.taskTitlePlaceholder")}
+              className="h-9 text-sm"
+            />
+          )}
 
           {editImagePreview && (
             <div className="relative inline-block">

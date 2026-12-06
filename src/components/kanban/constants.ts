@@ -130,3 +130,34 @@ export const dateWithOffset = (days: number) => {
   const day = String(d.getDate()).padStart(2, "0");
   return `${y}-${m}-${day}`;
 };
+
+/** Returns local YYYY-MM-DD for today. */
+export const getLocalTodayStr = () => dateWithOffset(0);
+
+/** Returns local Monday..Sunday YYYY-MM-DD bounds for the current week. */
+export const getLocalWeekBounds = (): { start: string; end: string } => {
+  const now = new Date();
+  const dayOfWeek = (now.getDay() + 6) % 7; // Monday = 0 .. Sunday = 6
+  const monday = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate() - dayOfWeek
+  );
+  const sunday = new Date(
+    monday.getFullYear(),
+    monday.getMonth(),
+    monday.getDate() + 6
+  );
+  const fmt = (dt: Date) =>
+    `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(
+      dt.getDate()
+    ).padStart(2, "0")}`;
+  return { start: fmt(monday), end: fmt(sunday) };
+};
+
+/** Returns a YYYY-MM-DD within the current week that is NOT today (prefers tomorrow, falls back to yesterday on Sunday). */
+export const getDefaultThisWeekDateStr = (): string => {
+  const today = getLocalTodayStr();
+  const { end } = getLocalWeekBounds();
+  return today < end ? dateWithOffset(1) : dateWithOffset(-1);
+};

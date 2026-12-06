@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   Calendar,
@@ -7,6 +7,7 @@ import {
   ChevronRight,
   ChevronUp,
   Clock,
+  Copy,
   FileText,
   Folder,
   Globe,
@@ -24,6 +25,7 @@ import {
   InsertPosition,
   TASK_PRIORITY_CARD_CLASS,
   TranslateFn,
+  copyTextToClipboard,
   formatShortDate,
   parseTaskUrl,
 } from "./constants";
@@ -66,12 +68,13 @@ export interface TaskCardActions {
   setEstimatedMinutes: (task: TaskItem, minutes: number) => void;
   setTaskSchedule: (taskId: string, dueDate?: string, startTime?: string) => void;
   openTaskEditor: (task: TaskItem) => void;
-  startRename: (task: TaskItem) => void;
+  startRename: (task: TaskItem, colId: string) => void;
   commitRename: (taskId: string, title: string) => void;
   cancelRename: () => void;
   startFocus: (task: TaskItem) => void;
   toggleStar: (task: TaskItem) => void;
   requestDelete: (task: TaskItem) => void;
+  onSelectCard: (task: TaskItem, e: React.MouseEvent) => void;
 }
 
 export interface TaskCardProps {
@@ -81,6 +84,11 @@ export interface TaskCardProps {
   showImage: boolean;
   showEffort: boolean;
   showDate: boolean;
+  hideTodayDateLabel?: boolean;
+  minimalMode: boolean;
+  isSelected: boolean;
+  selectionOrder: number | null;
+  multiSelectActive: boolean;
   isFocusing: boolean;
   isRenaming: boolean;
   isBeingDragged: boolean;
@@ -551,16 +559,28 @@ const InlineTitleInput: React.FC<{
   onCancel: () => void;
 }> = ({ initialTitle, placeholder, onCommit, onCancel }) => {
   const [value, setValue] = useState(initialTitle);
-  const inputRef = useRef<HTMLInputElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const composingRef = useRef(false);
   const finishedRef = useRef(false);
 
-  useEffect(() => {
-    const el = inputRef.current;
+  const syncHeight = () => {
+    const el = textareaRef.current;
     if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.max(24, el.scrollHeight)}px`;
+  };
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    syncHeight();
     el.focus();
     el.select();
   }, []);
+
+  useEffect(() => {
+    syncHeight();
+  }, [value]);
 
   const commit = () => {
     if (finishedRef.current) return;
@@ -575,9 +595,9 @@ const InlineTitleInput: React.FC<{
   };
 
   return (
-    <input
-      ref={inputRef}
-      type="text"
+    <textarea
+      ref={textareaRef}
+      rows={1}
       value={value}
       onChange={(e) => setValue(e.target.value)}
       onCompositionStart={() => {
@@ -591,7 +611,7 @@ const InlineTitleInput: React.FC<{
       onClick={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
       onKeyDown={(e) => {
-        if (e.key === "Enter") {
+        if (e.key === "Enter" && !e.shiftKey) {
           if (composingRef.current || e.nativeEvent.isComposing) return;
           e.preventDefault();
           e.stopPropagation();
@@ -603,7 +623,7 @@ const InlineTitleInput: React.FC<{
         }
       }}
       placeholder={placeholder}
-      className="w-full min-w-0 rounded border border-primary/60 bg-background px-1.5 py-0.5 text-[13px] leading-snug text-foreground focus:outline-none"
+      className="w-full min-w-0 resize-none overflow-hidden rounded border border-primary/60 bg-background px-1.5 py-1 text-[13px] leading-snug text-foreground focus:outline-none"
     />
   );
 };
@@ -951,6 +971,11 @@ const TaskCardImpl: React.FC<TaskCardProps> = ({
   showImage,
   showEffort,
   showDate,
+  hideTodayDateLabel = false,
+  minimalMode,
+  isSelected,
+  selectionOrder,
+  multiSelectActive,
   isFocusing,
   isRenaming,
   isBeingDragged,
@@ -962,6 +987,34 @@ const TaskCardImpl: React.FC<TaskCardProps> = ({
   const [isFileDragOver, setIsFileDragOver] = useState(false);
   const [isEffortPressed, setIsEffortPressed] = useState(false);
   const [scheduleHoverOpen, setScheduleHoverOpen] = useState(false);
+  const [copiedText, setCopiedText] = useState(false);
+  const [isExpanded, setIsExpanded] = useState(false);
+  const [isOverflowing, setIsOverflowing] = useState(false);
+  const [hoverPreviewPos, setHoverPreviewPos] = useState<{
+    left: number;
+    top: number;
+  } | null>(null);
+  const cardElRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const hoverPreviewTimerRef = useRef<number | null>(null);
+
+  const clearHoverPreview = () => {
+    if (hoverPreviewTimerRef.current !== null) {
+      window.clearTimeout(hoverPreviewTimerRef.current);
+      hoverPreviewTimerRef.current = null;
+    }
+    setHoverPreviewPos(null);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+      if (hoverPreviewTimerRef.current !== null) {
+        window.clearTimeout(hoverPreviewTimerRef.current);
+      }
+    };
+  }, []);
   const isDone = task.status === "done";
   const showInsertBefore = insertPosition === "before";
   const showInsertAfter = insertPosition === "after";
@@ -982,12 +1035,72 @@ const TaskCardImpl: React.FC<TaskCardProps> = ({
   const effectiveNotes =
     rawNotes && !isRedundantPathNote ? rawNotes : undefined;
 
+  useLayoutEffect(() => {
+    const el = contentRef.current;
+    if (!el || isExpanded || isRenaming || isCollapsed) {
+      if (isRenaming || isCollapsed) setIsOverflowing(false);
+      return;
+    }
+    const check = () => {
+      setIsOverflowing(el.scrollHeight > el.clientHeight + 2);
+    };
+    check();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(check);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [displayTitle, effectiveNotes, minimalMode, showNotes, isExpanded, isRenaming, isCollapsed]);
+
+  useEffect(() => {
+    if (isExpanded || isRenaming || isBeingDragged || !isOverflowing) {
+      clearHoverPreview();
+    }
+  }, [isExpanded, isRenaming, isBeingDragged, isOverflowing]);
+
+  const scheduleHoverPreview = () => {
+    if (!isOverflowing || isExpanded || isRenaming || isBeingDragged) return;
+    if (hoverPreviewTimerRef.current !== null) {
+      window.clearTimeout(hoverPreviewTimerRef.current);
+    }
+    hoverPreviewTimerRef.current = window.setTimeout(() => {
+      hoverPreviewTimerRef.current = null;
+      const rect = cardElRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const tipW = 340;
+      const tipMaxH = 320;
+      let left = rect.right + 10;
+      if (left + tipW > window.innerWidth - 12) {
+        left = Math.max(12, rect.left - tipW - 10);
+      }
+      const top = Math.max(
+        12,
+        Math.min(rect.top, window.innerHeight - tipMaxH - 12)
+      );
+      setHoverPreviewPos({ left, top });
+    }, 220);
+  };
+
+  const handleCopyCardText = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const textToCopy =
+      effectiveNotes && !effectiveNotes.startsWith(displayTitle)
+        ? `${displayTitle}\n${effectiveNotes}`
+        : displayTitle;
+    void copyTextToClipboard(textToCopy);
+    setCopiedText(true);
+    if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopiedText(false);
+    }, 1400);
+  };
+
   const canCollapseCard =
-    (showNotes && Boolean(effectiveNotes)) ||
-    (showImage && Boolean(task.imagePreview)) ||
-    displayTitle.includes("\n") ||
-    displayTitle.length > 26 ||
-    isCollapsed;
+    !minimalMode &&
+    ((showNotes && Boolean(effectiveNotes)) ||
+      (showImage && Boolean(task.imagePreview)) ||
+      displayTitle.includes("\n") ||
+      displayTitle.length > 26 ||
+      isCollapsed);
 
   return (
     <div
@@ -1009,12 +1122,16 @@ const TaskCardImpl: React.FC<TaskCardProps> = ({
         <div className="mb-1.5 h-0.5 w-full rounded-full bg-primary shadow-[0_0_8px_hsl(var(--primary)/0.55)]" />
       )}
       <div
+        ref={cardElRef}
         draggable={!isRenaming && !isEffortPressed && !scheduleHoverOpen}
+        onMouseEnter={scheduleHoverPreview}
+        onMouseLeave={clearHoverPreview}
         onDragStart={(e) => {
           if (isRenaming || isEffortPressed || scheduleHoverOpen) {
             e.preventDefault();
             return;
           }
+          clearHoverPreview();
           actions.onImageLeave();
           actions.onDragStart(e, task.id);
         }}
@@ -1036,11 +1153,37 @@ const TaskCardImpl: React.FC<TaskCardProps> = ({
           if (isFileDragOver) setIsFileDragOver(false);
           actions.onDrop(e, colId, task.id);
         }}
-        className={`group ${
-          isRenaming ? "cursor-default" : "cursor-grab active:cursor-grabbing"
-        } rounded-md border px-2.5 py-2 transition-colors duration-150 ${
+        onClick={(e) => {
+          if (isRenaming) return;
+          if (multiSelectActive || e.ctrlKey || e.metaKey || e.shiftKey) {
+            e.preventDefault();
+            e.stopPropagation();
+            actions.onSelectCard(task, e);
+          }
+        }}
+        onDoubleClick={(e) => {
+          if (isRenaming || multiSelectActive) return;
+          if ((e.target as HTMLElement).closest("button, input, textarea")) {
+            return;
+          }
+          e.preventDefault();
+          e.stopPropagation();
+          clearHoverPreview();
+          actions.openTaskEditor(task);
+        }}
+        className={`group relative ${
+          isRenaming
+            ? "cursor-default"
+            : multiSelectActive
+            ? "cursor-pointer select-none"
+            : "cursor-grab active:cursor-grabbing"
+        } rounded-md border ${
+          minimalMode ? "px-2 py-1.5" : "px-2.5 py-2"
+        } transition-colors duration-150 ${
           isFileDragOver
             ? "border-primary/70 bg-primary/[0.1] ring-2 ring-primary/35 shadow-card-hover"
+            : isSelected
+            ? "border-primary/70 bg-primary/[0.09] ring-1 ring-primary/50 shadow-card-rest"
             : isBeingDragged
             ? "opacity-35 scale-[0.98] border-border bg-card shadow-none"
             : isFocusing
@@ -1055,24 +1198,45 @@ const TaskCardImpl: React.FC<TaskCardProps> = ({
         }`}
       >
         <div className="flex items-start gap-2">
-          {/* Minimalist Hairline Checkbox */}
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              actions.toggleDone(task);
-            }}
-            className={`mt-0.5 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[4px] border transition-colors ${
-              isDone
-                ? "border-primary/70 bg-primary/15 text-primary"
-                : "border-muted-foreground/50 hover:border-primary"
-            }`}
-            title={isDone ? t("kanban.restoreTodo") : t("kanban.markDone")}
-          >
-            {isDone && <Check className="h-2.5 w-2.5 stroke-[2.5]" />}
-          </button>
+          {/* Selection order badge when selected, otherwise Minimalist Hairline Checkbox */}
+          {isSelected && selectionOrder !== null ? (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                actions.onSelectCard(task, e);
+              }}
+              className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-primary font-mono text-[10px] font-semibold leading-none text-primary-foreground shadow-sm"
+              title={`已选中（第 ${selectionOrder} 项），点击取消`}
+            >
+              {selectionOrder}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                actions.toggleDone(task);
+              }}
+              className={`mt-0.5 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[4px] border transition-colors ${
+                isDone
+                  ? "border-primary/70 bg-primary/15 text-primary"
+                  : "border-muted-foreground/50 hover:border-primary"
+              }`}
+              title={isDone ? t("kanban.restoreTodo") : t("kanban.markDone")}
+            >
+              {isDone && <Check className="h-2.5 w-2.5 stroke-[2.5]" />}
+            </button>
+          )}
 
-          <div className="flex-1 min-w-0">
+          <div
+            ref={contentRef}
+            className={`flex-1 min-w-0 ${
+              !isRenaming && !isCollapsed && !isExpanded
+                ? "max-h-[4.6rem] overflow-hidden"
+                : ""
+            }`}
+          >
             <div className="flex items-start justify-between gap-1">
               <div className="flex min-w-0 flex-1 items-start gap-1.5">
                 {taskUrl ? (
@@ -1111,7 +1275,8 @@ const TaskCardImpl: React.FC<TaskCardProps> = ({
                     onDoubleClick={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
-                      actions.startRename(task);
+                      clearHoverPreview();
+                      actions.openTaskEditor(task);
                     }}
                     title={taskUrl.href}
                     className={`min-w-0 flex-1 truncate text-[13px] leading-snug underline decoration-primary/40 underline-offset-2 transition-colors hover:decoration-primary ${
@@ -1126,11 +1291,16 @@ const TaskCardImpl: React.FC<TaskCardProps> = ({
                   <p
                     onDoubleClick={(e) => {
                       e.stopPropagation();
-                      actions.startRename(task);
+                      clearHoverPreview();
+                      actions.openTaskEditor(task);
                     }}
-                    title={t("kanban.renameTip")}
+                    title={
+                      isOverflowing && !isExpanded
+                        ? undefined
+                        : "双击编辑详情"
+                    }
                     className={`min-w-0 flex-1 break-words text-[13px] leading-snug ${
-                      isCollapsed ? "truncate" : ""
+                      isCollapsed ? "truncate" : "whitespace-pre-wrap"
                     } ${
                       isDone ? "text-zinc-500 line-through" : "text-foreground"
                     }`}
@@ -1141,39 +1311,160 @@ const TaskCardImpl: React.FC<TaskCardProps> = ({
               </div>
 
               <div className="flex shrink-0 items-center gap-0.5">
-                {canCollapseCard && (
+                {!isRenaming && (isOverflowing || isExpanded) ? (
                   <button
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      actions.toggleCardCollapse(task.id);
+                      clearHoverPreview();
+                      setIsExpanded((v) => !v);
                     }}
-                    className="shrink-0 rounded p-0.5 text-zinc-500 opacity-60 transition hover:bg-white/[0.08] hover:text-zinc-200 group-hover:opacity-100"
-                    title={
-                      isCollapsed
-                        ? t("kanban.expandFolder")
-                        : t("kanban.collapseFolder")
-                    }
+                    className="shrink-0 rounded p-0.5 text-muted-foreground opacity-70 transition hover:bg-accent hover:text-foreground group-hover:opacity-100"
+                    title={isExpanded ? "收起内容" : "展开全部内容"}
                   >
-                    {isCollapsed ? (
-                      <ChevronRight className="h-3.5 w-3.5" />
+                    {isExpanded ? (
+                      <ChevronUp className="h-3.5 w-3.5" />
                     ) : (
                       <ChevronDown className="h-3.5 w-3.5" />
                     )}
                   </button>
+                ) : (
+                  canCollapseCard && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        actions.toggleCardCollapse(task.id);
+                      }}
+                      className="shrink-0 rounded p-0.5 text-zinc-500 opacity-60 transition hover:bg-white/[0.08] hover:text-zinc-200 group-hover:opacity-100"
+                      title={
+                        isCollapsed
+                          ? t("kanban.expandFolder")
+                          : t("kanban.collapseFolder")
+                      }
+                    >
+                      {isCollapsed ? (
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      ) : (
+                        <ChevronDown className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  )
                 )}
               </div>
             </div>
 
-            {!isCollapsed && showNotes && effectiveNotes && (
-              <p className="mt-1 line-clamp-2 whitespace-pre-wrap break-words text-xs leading-snug text-muted-foreground">
+            {!minimalMode && !isCollapsed && showNotes && effectiveNotes && (
+              <p
+                className={`mt-1 whitespace-pre-wrap break-words text-xs leading-snug text-muted-foreground ${
+                  isExpanded ? "" : "line-clamp-2"
+                }`}
+              >
                 {effectiveNotes}
               </p>
             )}
           </div>
         </div>
 
-        {!isCollapsed && (
+        {/* Minimalist mode: floating hover quick actions (zero extra vertical height) */}
+        {minimalMode && !isRenaming && !multiSelectActive && (
+          <div
+            className={`absolute ${
+              isOverflowing || isExpanded ? "right-7" : "right-1"
+            } top-1 z-10 flex items-center gap-0.5 rounded-md border border-border/70 bg-card/95 px-0.5 py-0.5 shadow-sm backdrop-blur-sm transition-opacity ${
+              scheduleHoverOpen || copiedText
+                ? "opacity-100"
+                : "pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100"
+            }`}
+          >
+            <button
+              type="button"
+              onClick={handleCopyCardText}
+              className={`rounded p-1 transition-colors hover:bg-accent ${
+                copiedText
+                  ? "text-emerald-400"
+                  : "text-zinc-400 hover:text-foreground"
+              }`}
+              title={copiedText ? "已复制文本" : "复制文本"}
+            >
+              {copiedText ? (
+                <Check className="h-3 w-3" />
+              ) : (
+                <Copy className="h-3 w-3" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                actions.startRename(task, colId);
+              }}
+              className="rounded p-1 text-zinc-400 hover:bg-accent hover:text-foreground"
+              title={t("kanban.renameCard")}
+            >
+              <Pencil className="h-3 w-3" />
+            </button>
+            <TaskQuickScheduleTrigger
+              task={task}
+              disabled={isBeingDragged}
+              onOpenChange={setScheduleHoverOpen}
+              onOpenEditor={() => actions.openTaskEditor(task)}
+              onScheduleChange={(d, tm) => actions.setTaskSchedule(task.id, d, tm)}
+              className={`rounded p-1 transition-colors hover:bg-accent ${
+                scheduleHoverOpen
+                  ? "bg-primary/15 text-primary"
+                  : "text-zinc-400 hover:text-foreground"
+              }`}
+              title="悬停快捷设置日期 · 点击打开完整弹窗"
+            >
+              <Calendar className="h-3 w-3" />
+            </TaskQuickScheduleTrigger>
+            {!isDone && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  actions.startFocus(task);
+                }}
+                className="rounded p-1 text-zinc-400 hover:bg-accent hover:text-shiba-400"
+                title={t("kanban.focus")}
+              >
+                <Play className="h-3 w-3" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                actions.toggleStar(task);
+              }}
+              className={`rounded p-1 hover:bg-accent ${
+                task.importance === 3
+                  ? "text-shiba-400"
+                  : "text-zinc-500 hover:text-foreground"
+              }`}
+              title={t("kanban.star")}
+            >
+              <Star
+                className="h-3 w-3"
+                fill={task.importance === 3 ? "currentColor" : "none"}
+              />
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                actions.requestDelete(task);
+              }}
+              className="rounded p-1 text-zinc-500 hover:bg-accent hover:text-rose-400"
+              title={t("common.delete")}
+            >
+              <Trash2 className="h-3 w-3" />
+            </button>
+          </div>
+        )}
+
+        {!minimalMode && !isCollapsed && (
           <div className="mt-1.5 flex items-center justify-between pl-5.5">
             <div className="flex flex-wrap items-center gap-1">
               {showEffort && (
@@ -1184,22 +1475,33 @@ const TaskCardImpl: React.FC<TaskCardProps> = ({
                   onPressChange={setIsEffortPressed}
                 />
               )}
-              {showDate && task.dueDate && (
-                <TaskQuickScheduleTrigger
-                  task={task}
-                  disabled={isBeingDragged}
-                  onOpenEditor={() => actions.openTaskEditor(task)}
-                  onScheduleChange={(d, tm) => actions.setTaskSchedule(task.id, d, tm)}
-                  className="flex items-center gap-1 rounded border border-primary/25 bg-primary/10 px-1.5 py-0.5 font-mono text-[11px] text-primary transition-colors hover:bg-primary/15"
-                  title="悬停快捷改期 · 点击打开详情设置"
-                >
-                  <Calendar className="h-2.5 w-2.5" />
-                  <span>
-                    {formatShortDate(task.dueDate)}
-                    {task.startTime ? ` ${task.startTime}` : ""}
-                  </span>
-                </TaskQuickScheduleTrigger>
-              )}
+              {showDate &&
+                task.dueDate &&
+                (!hideTodayDateLabel || Boolean(task.startTime)) && (
+                  <TaskQuickScheduleTrigger
+                    task={task}
+                    disabled={isBeingDragged}
+                    onOpenEditor={() => actions.openTaskEditor(task)}
+                    onScheduleChange={(d, tm) => actions.setTaskSchedule(task.id, d, tm)}
+                    className="flex items-center gap-1 rounded border border-primary/25 bg-primary/10 px-1.5 py-0.5 font-mono text-[11px] text-primary transition-colors hover:bg-primary/15"
+                    title="悬停快捷改期 · 点击打开详情设置"
+                  >
+                    {hideTodayDateLabel ? (
+                      <>
+                        <Clock className="h-2.5 w-2.5" />
+                        <span>{task.startTime}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Calendar className="h-2.5 w-2.5" />
+                        <span>
+                          {formatShortDate(task.dueDate)}
+                          {task.startTime ? ` ${task.startTime}` : ""}
+                        </span>
+                      </>
+                    )}
+                  </TaskQuickScheduleTrigger>
+                )}
               {showImage && task.imagePreview && (
                 <button
                   type="button"
@@ -1241,16 +1543,32 @@ const TaskCardImpl: React.FC<TaskCardProps> = ({
 
             <div
               className={`flex items-center gap-0.5 transition ${
-                scheduleHoverOpen
+                scheduleHoverOpen || copiedText
                   ? "opacity-100"
                   : "opacity-100 sm:opacity-0 sm:group-hover:opacity-100"
               }`}
             >
               <button
                 type="button"
+                onClick={handleCopyCardText}
+                className={`rounded p-1 hover:bg-white/[0.08] ${
+                  copiedText
+                    ? "text-emerald-400"
+                    : "text-zinc-400 hover:text-zinc-100"
+                }`}
+                title={copiedText ? "已复制文本" : "复制文本"}
+              >
+                {copiedText ? (
+                  <Check className="h-3 w-3" />
+                ) : (
+                  <Copy className="h-3 w-3" />
+                )}
+              </button>
+              <button
+                type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  actions.startRename(task);
+                  actions.startRename(task, colId);
                 }}
                 className="rounded p-1 text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-100"
                 title={t("kanban.renameCard")}
@@ -1309,6 +1627,26 @@ const TaskCardImpl: React.FC<TaskCardProps> = ({
       {showInsertAfter && (
         <div className="mt-1.5 h-0.5 w-full rounded-full bg-shiba-400 shadow-[0_0_8px_rgba(251,191,36,0.6)]" />
       )}
+
+      {/* Full-content hover preview tooltip when card text exceeds max height */}
+      {hoverPreviewPos &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            style={{ left: hoverPreviewPos.left, top: hoverPreviewPos.top }}
+            className="pointer-events-none fixed z-[9999] max-h-[60vh] w-[340px] max-w-[85vw] overflow-hidden rounded-lg border border-border bg-popover/98 px-3 py-2 text-popover-foreground shadow-popover-soft backdrop-blur-md"
+          >
+            <p className="whitespace-pre-wrap break-words text-[12.5px] leading-relaxed text-foreground">
+              {displayTitle}
+            </p>
+            {effectiveNotes && !effectiveNotes.startsWith(displayTitle) && (
+              <p className="mt-1.5 whitespace-pre-wrap break-words border-t border-border/60 pt-1.5 text-[11.5px] leading-relaxed text-muted-foreground">
+                {effectiveNotes}
+              </p>
+            )}
+          </div>,
+          document.body
+        )}
     </div>
   );
 };

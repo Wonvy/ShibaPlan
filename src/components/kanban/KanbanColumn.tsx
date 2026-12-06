@@ -1,6 +1,22 @@
-import React from "react";
-import { Folder, Maximize2, Minimize2, SquarePen, Trash2 } from "lucide-react";
-import { BoardColumn, TaskItem } from "../../types";
+import React, { useState } from "react";
+import { createPortal } from "react-dom";
+import {
+  ArrowLeft,
+  CalendarClock,
+  ChevronDown,
+  ChevronRight,
+  Folder,
+  History,
+  Maximize2,
+  Minimize2,
+  Pencil,
+  Plus,
+  RotateCcw,
+  SquarePen,
+  Trash2,
+  X,
+} from "lucide-react";
+import { BoardColumn, ColumnGroup, TaskItem } from "../../types";
 import { FolderEntry } from "../../lib/storage";
 import { InsertPosition, TranslateFn } from "./constants";
 import { TaskCard, TaskCardActions } from "./TaskCard";
@@ -16,11 +32,14 @@ export interface KanbanColumnActions {
     colIndex: number
   ) => void;
   toggleColumnCollapse: (colId: string) => void;
+  toggleColumnPin: (colId: string) => void;
   hoverEnter: (colId: string) => void;
   hoverLeave: (colId: string) => void;
   columnDragOver: (e: React.DragEvent<HTMLDivElement>, colId: string) => void;
-  columnDragLeave: (colId: string) => void;
+  columnDragLeave: (e: React.DragEvent<HTMLDivElement>, colId: string) => void;
   columnDrop: (e: React.DragEvent<HTMLDivElement>, colId: string) => void;
+  gapDragOver: (e: React.DragEvent<HTMLDivElement>, afterColId: string) => void;
+  gapDrop: (e: React.DragEvent<HTMLDivElement>, afterColId: string) => void;
   startResizeFolderHeight: (e: React.MouseEvent, col: BoardColumn) => void;
   resetFolderHeight: (colId: string) => void;
   startResizeColumn: (e: React.MouseEvent, col: BoardColumn) => void;
@@ -31,19 +50,31 @@ export interface KanbanColumnActions {
   setEditingColTitle: (value: string) => void;
   commitRenameColumn: (colId: string) => void;
   cancelRenameColumn: () => void;
-  startAddTask: (colId: string) => void;
+  startAddTask: (colId: string, groupId?: string) => void;
   openAddTaskModal: (colId: string) => void;
   setDraftTaskTitle: (value: string) => void;
-  commitAddTask: (colId: string) => void;
+  commitAddTask: (colId: string, groupId?: string) => void;
   cancelAddTask: () => void;
   requestDeleteColumn: (col: BoardColumn) => void;
+  renameGroup: (colId: string, groupId: string, title: string) => void;
+  toggleGroupCollapse: (colId: string, groupId: string) => void;
+  deleteGroup: (colId: string, groupId: string) => void;
+  dropOnGroup: (e: React.DragEvent, colId: string, groupId: string) => void;
 }
 
 export interface KanbanColumnProps {
   col: BoardColumn;
   colIndex: number;
   colTasks: TaskItem[];
+  scheduleTodayTasks?: TaskItem[];
+  scheduleWeekTasks?: TaskItem[];
+  scheduleTab?: "today" | "week";
+  onChangeScheduleTab?: (tab: "today" | "week") => void;
   layoutMode: "row" | "canvas";
+  isStacked?: boolean;
+  stackHeightMode?: "equal" | "auto";
+  hideGapHandle?: boolean;
+  stickyLeft: number | null;
   canvasX: number | null;
   canvasY: number | null;
   colWidth: number;
@@ -51,12 +82,19 @@ export interface KanbanColumnProps {
   isDropTarget: boolean;
   isDraggingColumn: boolean;
   insertSide: "left" | "right" | null;
+  isNextColInsertLeft: boolean;
   isResizingWidth: boolean;
   isResizingFolder: boolean;
   isEditingTitle: boolean;
   editingTitle: string;
   isAddingTask: boolean;
+  addingTaskGroupId: string | null;
   draftTaskTitle: string;
+  globalMinimalMode: boolean;
+  selectedTaskOrder: Map<string, number>;
+  multiSelectActive: boolean;
+  editingGroupId: string | null;
+  onFinishEditingGroup: () => void;
   activeColumnGap: number;
   isResizingGap: boolean;
   activeTaskId: string | null;
@@ -77,22 +115,29 @@ const ColumnGapHandle: React.FC<{
   col: BoardColumn;
   activeColumnGap: number;
   isResizingGap: boolean;
+  isDropInsertHere: boolean;
   actions: KanbanColumnActions;
-}> = ({ col, activeColumnGap, isResizingGap, actions }) => (
+}> = ({ col, activeColumnGap, isResizingGap, isDropInsertHere, actions }) => (
   <div
     onMouseDown={(e) => actions.startResizeColumnGap(e, col)}
     onDoubleClick={() => actions.resetColumnGap(col.id)}
-    style={{ width: activeColumnGap }}
-    className="group/gap relative flex shrink-0 cursor-col-resize items-center justify-center"
+    onDragOver={(e) => actions.gapDragOver(e, col.id)}
+    onDrop={(e) => actions.gapDrop(e, col.id)}
+    style={{ width: Math.max(activeColumnGap, isDropInsertHere ? 14 : 0) }}
+    className="group/gap relative flex shrink-0 cursor-col-resize items-center justify-center transition-[width] duration-100"
     title="左右拖动调整此列间距，双击恢复默认"
   >
-    <div
-      className={`h-12 w-0.5 rounded-full transition ${
-        isResizingGap
-          ? "h-24 bg-shiba-400"
-          : "bg-transparent group-hover/gap:bg-shiba-400/60"
-      }`}
-    />
+    {isDropInsertHere ? (
+      <div className="pointer-events-none my-2 h-[calc(100%-16px)] w-0.5 rounded-full bg-primary/90" />
+    ) : (
+      <div
+        className={`h-12 w-0.5 rounded-full transition ${
+          isResizingGap
+            ? "h-24 bg-shiba-400"
+            : "bg-transparent group-hover/gap:bg-shiba-400/60"
+        }`}
+      />
+    )}
     {isResizingGap && (
       <span className="pointer-events-none absolute top-2 rounded bg-[#1c1c21] px-1 py-0.5 font-mono text-xs text-shiba-400 shadow">
         {activeColumnGap}
@@ -101,11 +146,173 @@ const ColumnGapHandle: React.FC<{
   </div>
 );
 
+const GroupDividerHeader: React.FC<{
+  colId: string;
+  group: ColumnGroup;
+  taskCount: number;
+  autoEdit: boolean;
+  onFinishAutoEdit: () => void;
+  actions: KanbanColumnActions;
+  t: TranslateFn;
+}> = ({
+  colId,
+  group,
+  taskCount,
+  autoEdit,
+  onFinishAutoEdit,
+  actions,
+  t,
+}) => {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(group.title);
+  const [isDragOver, setIsDragOver] = useState(false);
+
+  const isEditing = editing || autoEdit;
+
+  const commit = () => {
+    setEditing(false);
+    onFinishAutoEdit();
+    actions.renameGroup(colId, group.id, draft.trim());
+  };
+
+  const cancel = () => {
+    setEditing(false);
+    setDraft(group.title);
+    onFinishAutoEdit();
+  };
+
+  return (
+    <div
+      data-kanban-group-divider="true"
+      onDragOver={(e) => {
+        if (e.dataTransfer.types.includes("application/x-shibaplan-column")) {
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        if (!isDragOver) setIsDragOver(true);
+      }}
+      onDragLeave={() => {
+        if (isDragOver) setIsDragOver(false);
+      }}
+      onDrop={(e) => {
+        if (e.dataTransfer.types.includes("application/x-shibaplan-column")) {
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        setIsDragOver(false);
+        actions.dropOnGroup(e, colId, group.id);
+      }}
+      className={`group/divider relative my-1.5 flex items-center gap-1.5 rounded px-0.5 py-0.5 select-none transition-colors ${
+        isDragOver ? "bg-primary/15 ring-1 ring-primary/50" : ""
+      }`}
+    >
+      {isEditing ? (
+        <input
+          autoFocus
+          type="text"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={commit}
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              commit();
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              cancel();
+            }
+          }}
+          placeholder={t("kanban.groupPlaceholder")}
+          className="w-36 shrink-0 rounded border border-primary/60 bg-background px-1.5 py-0.5 text-[11px] text-foreground placeholder:text-muted-foreground/60 focus:outline-none"
+        />
+      ) : group.title ? (
+        <button
+          type="button"
+          onClick={() => actions.toggleGroupCollapse(colId, group.id)}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            setDraft(group.title);
+            setEditing(true);
+          }}
+          title="点击折叠/展开，双击重命名"
+          className="flex max-w-[160px] shrink-0 items-center gap-1 rounded py-0.5 pl-0.5 pr-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent/70 hover:text-foreground"
+        >
+          {group.collapsed ? (
+            <ChevronRight className="h-3 w-3 shrink-0 opacity-75" />
+          ) : (
+            <ChevronDown className="h-3 w-3 shrink-0 opacity-75" />
+          )}
+          <span className="truncate">{group.title}</span>
+          <span className="font-mono text-[10px] opacity-60">{taskCount}</span>
+        </button>
+      ) : null}
+
+      <div
+        className={`h-px flex-1 transition-colors ${
+          isDragOver ? "bg-primary" : "bg-border/90"
+        }`}
+      />
+
+      {/* Hover controls */}
+      {!isEditing && (
+        <div className="absolute right-0.5 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded bg-surface/95 px-0.5 opacity-0 shadow-sm transition-opacity group-hover/divider:opacity-100">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setDraft(group.title);
+              setEditing(true);
+            }}
+            className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+            title="重命名分组"
+          >
+            <Pencil className="h-2.5 w-2.5" />
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              actions.startAddTask(colId, group.id);
+            }}
+            className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+            title="在此分组添加卡片"
+          >
+            <Plus className="h-2.5 w-2.5" />
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              actions.deleteGroup(colId, group.id);
+            }}
+            className="rounded p-0.5 text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
+            title="移除分割线（保留卡片）"
+          >
+            <X className="h-2.5 w-2.5" />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+};
+
 const KanbanColumnImpl: React.FC<KanbanColumnProps> = ({
   col,
   colIndex,
   colTasks,
+  scheduleTodayTasks,
+  scheduleWeekTasks,
+  scheduleTab = "today",
+  onChangeScheduleTab,
   layoutMode,
+  isStacked = false,
+  stackHeightMode = "equal",
+  hideGapHandle = false,
+  stickyLeft,
   canvasX,
   canvasY,
   colWidth,
@@ -113,12 +320,19 @@ const KanbanColumnImpl: React.FC<KanbanColumnProps> = ({
   isDropTarget,
   isDraggingColumn,
   insertSide,
+  isNextColInsertLeft,
   isResizingWidth,
   isResizingFolder,
   isEditingTitle,
   editingTitle,
   isAddingTask,
+  addingTaskGroupId,
   draftTaskTitle,
+  globalMinimalMode,
+  selectedTaskOrder,
+  multiSelectActive,
+  editingGroupId,
+  onFinishEditingGroup,
   activeColumnGap,
   isResizingGap,
   activeTaskId,
@@ -134,29 +348,60 @@ const KanbanColumnImpl: React.FC<KanbanColumnProps> = ({
   cardActions,
   actions,
 }) => {
-  const pendingCount = colTasks.filter(
+  const isScheduleColumn = col.kind === "schedule";
+  const showWeekTab = col.display?.showWeekTab ?? true;
+  const activeScheduleTab = showWeekTab ? scheduleTab : "today";
+  const [showArchive, setShowArchive] = useState(false);
+  const [archiveHoverPos, setArchiveHoverPos] = useState<{
+    left: number;
+    bottom: number;
+  } | null>(null);
+
+  const effectiveTasks = isScheduleColumn
+    ? activeScheduleTab === "week"
+      ? scheduleWeekTasks ?? []
+      : scheduleTodayTasks ?? []
+    : colTasks;
+
+  const activeTasks = effectiveTasks.filter((tItem) => tItem.status !== "done");
+  const archivedTasks = effectiveTasks
+    .filter((tItem) => tItem.status === "done")
+    .sort((a, b) =>
+      (b.completedAt ?? b.createdAt).localeCompare(a.completedAt ?? a.createdAt)
+    );
+
+  const todayActiveCount = (scheduleTodayTasks ?? []).filter(
     (tItem) => tItem.status !== "done"
   ).length;
-  const colDoneCount = colTasks.length - pendingCount;
-  const estMinutes = colTasks
-    .filter((tItem) => tItem.status !== "done")
-    .reduce((sum, item) => sum + item.estimatedMinutes, 0);
+  const weekActiveCount = (scheduleWeekTasks ?? []).filter(
+    (tItem) => tItem.status !== "done"
+  ).length;
+
+  const pendingCount = activeTasks.length;
+  const colDoneCount = archivedTasks.length;
+  const estMinutes = activeTasks.reduce(
+    (sum, item) => sum + item.estimatedMinutes,
+    0
+  );
 
   const canvasPos =
     canvasX !== null && canvasY !== null ? { x: canvasX, y: canvasY } : null;
 
-  const showLeftInsert = insertSide === "left";
-  const showRightInsert = insertSide === "right";
+  const showLeftEdgeInsert = !isStacked && colIndex === 0 && insertSide === "left";
+  const showStackedTopInsert = isStacked && insertSide === "left";
+  const showStackedBottomInsert = isStacked && insertSide === "right";
+  const showGapInsertAfter = !isStacked && (insertSide === "right" || isNextColInsertLeft);
 
   const setRef = (el: HTMLDivElement | null) =>
     actions.registerColumnRef(col.id, el);
 
   const gapHandle =
-    layoutMode === "row" ? (
+    layoutMode === "row" && !hideGapHandle ? (
       <ColumnGapHandle
         col={col}
         activeColumnGap={activeColumnGap}
         isResizingGap={isResizingGap}
+        isDropInsertHere={showGapInsertAfter}
         actions={actions}
       />
     ) : null;
@@ -164,9 +409,9 @@ const KanbanColumnImpl: React.FC<KanbanColumnProps> = ({
   /* Folder-Style Collapsed Column View */
   if (col.collapsed) {
     const progress =
-      colTasks.length === 0
+      effectiveTasks.length === 0
         ? 0
-        : Math.round((colDoneCount / colTasks.length) * 100);
+        : Math.round((colDoneCount / effectiveTasks.length) * 100);
 
     return (
       <>
@@ -187,6 +432,12 @@ const KanbanColumnImpl: React.FC<KanbanColumnProps> = ({
                   top: canvasPos.y,
                   width: 224,
                 }
+              : stickyLeft !== null
+              ? {
+                  position: "sticky" as const,
+                  left: stickyLeft,
+                  zIndex: 25,
+                }
               : {}),
             ...(folderHeight ? { height: folderHeight } : {}),
           }}
@@ -197,10 +448,11 @@ const KanbanColumnImpl: React.FC<KanbanColumnProps> = ({
             }
             actions.toggleColumnCollapse(col.id);
           }}
+          onContextMenu={(e) => actions.openColumnHeaderMenu(e, col.id)}
           onMouseEnter={() => actions.hoverEnter(col.id)}
           onMouseLeave={() => actions.hoverLeave(col.id)}
           onDragOver={(e) => actions.columnDragOver(e, col.id)}
-          onDragLeave={() => actions.columnDragLeave(col.id)}
+          onDragLeave={(e) => actions.columnDragLeave(e, col.id)}
           onDrop={(e) => actions.columnDrop(e, col.id)}
           className={`group/folder relative flex w-56 shrink-0 flex-col justify-between gap-2.5 rounded-lg border p-3 transition-all duration-150 ${
             folderHeight ? "" : "h-fit"
@@ -214,11 +466,14 @@ const KanbanColumnImpl: React.FC<KanbanColumnProps> = ({
               : "border-border bg-card shadow-card-rest hover:border-foreground/15 hover:bg-surface-elevated"
           }`}
         >
-          {showLeftInsert && (
-            <div className="pointer-events-none absolute -left-1.5 bottom-2 top-2 z-30 w-0.5 rounded-full bg-primary" />
+          {showLeftEdgeInsert && (
+            <div className="pointer-events-none absolute bottom-2 left-0 top-2 z-30 w-0.5 rounded-full bg-primary/90" />
           )}
-          {showRightInsert && (
-            <div className="pointer-events-none absolute -right-1.5 bottom-2 top-2 z-30 w-0.5 rounded-full bg-primary" />
+          {showStackedTopInsert && (
+            <div className="pointer-events-none absolute inset-x-2 top-0 z-30 h-0.5 rounded-full bg-primary/90" />
+          )}
+          {showStackedBottomInsert && (
+            <div className="pointer-events-none absolute inset-x-2 bottom-0 z-30 h-0.5 rounded-full bg-primary/90" />
           )}
           <div className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
@@ -308,6 +563,62 @@ const KanbanColumnImpl: React.FC<KanbanColumnProps> = ({
   const showImage = col.display?.showImage ?? true;
   const showEffort = col.display?.showEffort ?? true;
   const showDate = col.display?.showDate ?? true;
+  const minimalMode = col.display?.minimal ?? globalMinimalMode;
+
+  const groups = col.groups ?? [];
+  const validGroupIds = new Set(groups.map((g) => g.id));
+  const ungroupedTasks =
+    groups.length > 0
+      ? activeTasks.filter(
+          (item) => !item.groupId || !validGroupIds.has(item.groupId)
+        )
+      : activeTasks;
+
+  const formatArchiveTime = (iso?: string) => {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    return `${m}/${day} ${hh}:${mm}`;
+  };
+
+  const renderTaskCard = (task: TaskItem) => {
+    const isBeingDragged = dragTaskId === task.id;
+    const insertPosition =
+      !isBeingDragged && dragOverSlot?.taskId === task.id
+        ? dragOverSlot.position
+        : null;
+    return (
+      <TaskCard
+        key={task.id}
+        task={task}
+        colId={col.id}
+        showNotes={showNotes}
+        showImage={showImage}
+        showEffort={showEffort}
+        showDate={showDate}
+        hideTodayDateLabel={isScheduleColumn && activeScheduleTab === "today"}
+        minimalMode={minimalMode}
+        isSelected={selectedTaskOrder.has(task.id)}
+        selectionOrder={selectedTaskOrder.get(task.id) ?? null}
+        multiSelectActive={multiSelectActive}
+        isFocusing={activeTaskId === task.id}
+        isRenaming={renamingTaskId === task.id}
+        isBeingDragged={isBeingDragged}
+        insertPosition={insertPosition}
+        isCollapsed={Boolean(collapsedCards[task.id])}
+        expandedFolders={expandedFolders}
+        folderFiles={folderFiles}
+        loadingFolders={loadingFolders}
+        locale={locale}
+        t={t}
+        actions={cardActions}
+      />
+    );
+  };
 
   return (
     <>
@@ -328,15 +639,32 @@ const KanbanColumnImpl: React.FC<KanbanColumnProps> = ({
                   typeof window !== "undefined" && window.innerWidth < 640
                     ? undefined
                     : colWidth,
+                ...(stickyLeft !== null
+                  ? {
+                      position: "sticky" as const,
+                      left: stickyLeft,
+                      zIndex: 25,
+                    }
+                  : {}),
               }
         }
         onMouseEnter={() => actions.hoverEnter(col.id)}
         onMouseLeave={() => actions.hoverLeave(col.id)}
         onDragOver={(e) => actions.columnDragOver(e, col.id)}
-        onDragLeave={() => actions.columnDragLeave(col.id)}
+        onDragLeave={(e) => actions.columnDragLeave(e, col.id)}
         onDrop={(e) => actions.columnDrop(e, col.id)}
-        className={`relative flex w-[84vw] sm:w-auto shrink-0 snap-center flex-col overflow-hidden rounded-lg border p-2.5 transition-all duration-150 ${
+        className={`group/boardcol relative flex w-[84vw] sm:w-auto flex-col overflow-hidden rounded-lg border p-2.5 transition-all duration-150 ${
+          isStacked
+            ? stackHeightMode === "auto"
+              ? "min-h-[104px] shrink"
+              : "flex-1 min-h-0"
+            : "shrink-0 snap-center"
+        } ${
           isDraggingColumn ? "opacity-40 scale-[0.98]" : ""
+        } ${
+          stickyLeft !== null
+            ? "shadow-[6px_0_16px_-6px_rgba(0,0,0,0.16)] ring-1 ring-primary/20"
+            : ""
         } ${
           isDropTarget
             ? "border-primary/55 bg-surface-elevated shadow-card-hover"
@@ -345,11 +673,14 @@ const KanbanColumnImpl: React.FC<KanbanColumnProps> = ({
             : "border-border/80 bg-surface shadow-col-rest"
         }`}
       >
-        {showLeftInsert && (
-          <div className="pointer-events-none absolute -left-1.5 bottom-3 top-3 z-30 w-0.5 rounded-full bg-primary" />
+        {showLeftEdgeInsert && (
+          <div className="pointer-events-none absolute bottom-2 left-0 top-2 z-30 w-0.5 rounded-full bg-primary/90" />
         )}
-        {showRightInsert && (
-          <div className="pointer-events-none absolute -right-1.5 bottom-3 top-3 z-30 w-0.5 rounded-full bg-primary" />
+        {showStackedTopInsert && (
+          <div className="pointer-events-none absolute inset-x-2 top-0 z-30 h-0.5 rounded-full bg-primary/90" />
+        )}
+        {showStackedBottomInsert && (
+          <div className="pointer-events-none absolute inset-x-2 bottom-0 z-30 h-0.5 rounded-full bg-primary/90" />
         )}
         {/* Right-edge Drag Resize Handle */}
         <div
@@ -389,44 +720,118 @@ const KanbanColumnImpl: React.FC<KanbanColumnProps> = ({
               : "cursor-grab active:cursor-grabbing"
           }`}
         >
-          <div className="flex items-center gap-2 min-w-0 flex-1">
-            <span
-              className="h-2 w-2 shrink-0 rounded-full"
-              style={{ backgroundColor: col.color }}
-            />
-            {isEditingTitle ? (
-              <input
-                autoFocus
-                value={editingTitle}
-                onChange={(e) => actions.setEditingColTitle(e.target.value)}
-                onBlur={() => actions.commitRenameColumn(col.id)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") actions.commitRenameColumn(col.id);
-                  if (e.key === "Escape") actions.cancelRenameColumn();
-                }}
-                className="w-full rounded border border-primary/50 bg-background px-1.5 py-0.5 text-xs font-medium text-foreground focus:outline-none"
-              />
+          <div className="flex items-center gap-1.5 min-w-0 flex-1">
+            {isScheduleColumn ? (
+              <>
+                <CalendarClock
+                  className="h-3.5 w-3.5 shrink-0"
+                  style={{ color: col.color }}
+                />
+                {showWeekTab ? (
+                  <div
+                    className="grid min-w-0 flex-1 grid-cols-2 gap-1"
+                    title="双击空白处折叠，右键可隐藏本周任务或设置显示项"
+                  >
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onChangeScheduleTab?.("today");
+                      }}
+                      onDragOver={(e) => {
+                        if (
+                          !e.dataTransfer.types.includes(
+                            "application/x-shibaplan-column"
+                          )
+                        ) {
+                          onChangeScheduleTab?.("today");
+                        }
+                      }}
+                      className={`flex min-w-0 items-center justify-center gap-1 rounded px-1.5 py-0.5 text-[12.5px] tracking-[-0.01em] transition-colors ${
+                        activeScheduleTab === "today"
+                          ? "bg-accent font-medium text-foreground"
+                          : "text-muted-foreground hover:bg-accent/50 hover:text-foreground"
+                      }`}
+                    >
+                      <span className="truncate">{t("kanban.scheduleToday")}</span>
+                      <span className="shrink-0 font-mono text-[10px] opacity-65">
+                        {todayActiveCount}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onChangeScheduleTab?.("week");
+                      }}
+                      onDragOver={(e) => {
+                        if (
+                          !e.dataTransfer.types.includes(
+                            "application/x-shibaplan-column"
+                          )
+                        ) {
+                          onChangeScheduleTab?.("week");
+                        }
+                      }}
+                      className={`flex min-w-0 items-center justify-center gap-1 rounded px-1.5 py-0.5 text-[12.5px] tracking-[-0.01em] transition-colors ${
+                        activeScheduleTab === "week"
+                          ? "bg-accent font-medium text-foreground"
+                          : "text-muted-foreground hover:bg-accent/50 hover:text-foreground"
+                      }`}
+                    >
+                      <span className="truncate">{t("kanban.scheduleWeek")}</span>
+                      <span className="shrink-0 font-mono text-[10px] opacity-65">
+                        {weekActiveCount}
+                      </span>
+                    </button>
+                  </div>
+                ) : (
+                  <span
+                    className="flex items-center gap-1.5 truncate text-[12.5px] font-medium tracking-[-0.01em] text-foreground select-none"
+                    title="双击折叠，右键可显示本周任务或设置显示项"
+                  >
+                    <span>{t("kanban.scheduleToday")}</span>
+                    <span className="font-mono text-[10px] text-muted-foreground">
+                      {todayActiveCount}
+                    </span>
+                  </span>
+                )}
+              </>
             ) : (
-              <span
-                className="truncate text-[12.5px] font-medium tracking-[-0.01em] text-foreground select-none"
-                title="双击折叠，右键重命名或设置显示项"
-              >
-                {col.title}
-              </span>
+              <>
+                <span
+                  className="h-2 w-2 shrink-0 rounded-full"
+                  style={{ backgroundColor: col.color }}
+                />
+                {isEditingTitle ? (
+                  <input
+                    autoFocus
+                    value={editingTitle}
+                    onChange={(e) => actions.setEditingColTitle(e.target.value)}
+                    onBlur={() => actions.commitRenameColumn(col.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") actions.commitRenameColumn(col.id);
+                      if (e.key === "Escape") actions.cancelRenameColumn();
+                    }}
+                    className="w-full rounded border border-primary/50 bg-background px-1.5 py-0.5 text-xs font-medium text-foreground focus:outline-none"
+                  />
+                ) : (
+                  <span
+                    className="truncate text-[12.5px] font-medium tracking-[-0.01em] text-foreground select-none"
+                    title="双击折叠，右键重命名或设置显示项"
+                  >
+                    {col.title}
+                  </span>
+                )}
+              </>
             )}
           </div>
 
           <div className="flex items-center gap-0.5">
             <button
-              onClick={() => actions.requestDeleteColumn(col)}
-              className="rounded-md p-1 text-muted-foreground/70 opacity-100 sm:opacity-0 transition sm:group-hover/col:opacity-100 hover:bg-destructive/15 hover:text-destructive"
-              title={t("kanban.deleteColumn")}
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-            </button>
-            <button
+              type="button"
               onClick={() => actions.toggleColumnCollapse(col.id)}
-              className="rounded-md p-1 text-muted-foreground opacity-100 sm:opacity-0 transition sm:group-hover/col:opacity-100 hover:bg-accent hover:text-foreground"
+              className="rounded-md p-1 text-muted-foreground opacity-0 transition group-hover/boardcol:opacity-100 hover:bg-accent hover:text-foreground"
               title="折叠为文件夹"
             >
               <Minimize2 className="h-3.5 w-3.5" />
@@ -447,8 +852,8 @@ const KanbanColumnImpl: React.FC<KanbanColumnProps> = ({
           </div>
         </div>
 
-        {/* Inline Add Task */}
-        {isAddingTask && (
+        {/* Inline Add Task (Column top when not targeting a specific group) */}
+        {isAddingTask && !addingTaskGroupId && (
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -473,86 +878,351 @@ const KanbanColumnImpl: React.FC<KanbanColumnProps> = ({
           </form>
         )}
 
-        {/* Cards (Double-click empty area to add card; Right-click for column menu) */}
-        <div
-          data-column-scroll="true"
-          onDoubleClick={(e) => {
-            if ((e.target as HTMLElement).closest("[data-kanban-card]")) {
-              return;
-            }
-            actions.startAddTask(col.id);
+        {/* Cards OR Archived List */}
+        {showArchive ? (
+          <div className="flex flex-1 flex-col overflow-hidden pb-8">
+            <div className="mb-1.5 flex items-center justify-between gap-2 rounded-md border border-border/60 bg-background/60 px-2 py-1">
+              <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-foreground">
+                <History className="h-3.5 w-3.5 text-muted-foreground" />
+                <span>已归档</span>
+                <span className="font-mono text-[10px] text-muted-foreground">
+                  {archivedTasks.length}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowArchive(false)}
+                className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              >
+                <ArrowLeft className="h-3 w-3" />
+                <span>返回</span>
+              </button>
+            </div>
+
+            <div
+              data-column-scroll="true"
+              className="flex-1 space-y-1.5 overflow-y-auto overscroll-contain pr-0.5"
+            >
+              {archivedTasks.length === 0 ? (
+                <div className="flex h-20 items-center justify-center rounded-md border border-dashed border-border/60 text-xs text-muted-foreground/60">
+                  暂无已归档任务
+                </div>
+              ) : (
+                archivedTasks.map((task) => {
+                  const firstLine =
+                    task.title.split(/\r?\n/)[0]?.trim() || task.title;
+                  const timeText = formatArchiveTime(
+                    task.completedAt ?? task.createdAt
+                  );
+                  return (
+                    <div
+                      key={task.id}
+                      className="group/arch flex items-start justify-between gap-1.5 rounded-md border border-border/55 bg-card/70 px-2 py-1.5 transition-colors hover:border-border hover:bg-card"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <p className="line-clamp-2 break-words text-[12.5px] leading-snug text-muted-foreground line-through">
+                          {firstLine}
+                        </p>
+                        {timeText && (
+                          <span className="mt-0.5 block font-mono text-[10px] text-muted-foreground/60">
+                            {timeText}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex shrink-0 items-center gap-0.5">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            cardActions.toggleDone(task);
+                          }}
+                          className="rounded p-1 text-primary/80 transition-colors hover:bg-primary/15 hover:text-primary"
+                          title="放回看板"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            cardActions.requestDelete(task);
+                          }}
+                          className="rounded p-1 text-muted-foreground/60 opacity-0 transition hover:bg-destructive/15 hover:text-destructive group-hover/arch:opacity-100"
+                          title={t("common.delete")}
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        ) : (
+          <div
+            data-column-scroll="true"
+            onDoubleClick={(e) => {
+              if (
+                (e.target as HTMLElement).closest(
+                  "[data-kanban-card], [data-kanban-group-divider]"
+                )
+              ) {
+                return;
+              }
+              actions.startAddTask(col.id);
+            }}
+            onContextMenu={(e) => {
+              if ((e.target as HTMLElement).closest("[data-kanban-card]")) {
+                return;
+              }
+              cardActions.openAreaContextMenu(e, {
+                kind: "column",
+                colId: col.id,
+              });
+            }}
+            className={`flex-1 ${
+              minimalMode ? "space-y-1" : "space-y-1.5"
+            } overflow-y-auto overscroll-contain pb-8 pr-0.5`}
+          >
+            {isScheduleColumn ? (
+              activeTasks.length === 0 ? (
+                <div className="flex h-20 items-center justify-center rounded-md border border-dashed border-border/70 px-3 text-center text-xs text-muted-foreground/60">
+                  {activeScheduleTab === "week"
+                    ? "本周暂无日程，可在「时间」添加或拖入卡片"
+                    : "今日暂无日程，可在「时间」添加或拖入卡片"}
+                </div>
+              ) : (
+                activeTasks.map(renderTaskCard)
+              )
+            ) : activeTasks.length === 0 && groups.length === 0 ? (
+              <div className="flex h-20 items-center justify-center rounded-md border border-dashed border-border/70 text-xs text-muted-foreground/60">
+                拖入卡片或点 + 新增
+              </div>
+            ) : (
+              <>
+                {ungroupedTasks.map(renderTaskCard)}
+
+                {groups.map((group) => {
+                  const groupTasks = activeTasks.filter(
+                    (item) => item.groupId === group.id
+                  );
+                  const isAddingInThisGroup =
+                    isAddingTask && addingTaskGroupId === group.id;
+                  return (
+                    <div
+                      key={group.id}
+                      className={minimalMode ? "space-y-1" : "space-y-1.5"}
+                    >
+                      <GroupDividerHeader
+                        colId={col.id}
+                        group={group}
+                        taskCount={groupTasks.length}
+                        autoEdit={editingGroupId === group.id}
+                        onFinishAutoEdit={onFinishEditingGroup}
+                        actions={actions}
+                        t={t}
+                      />
+
+                      {isAddingInThisGroup && (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            actions.commitAddTask(col.id, group.id);
+                          }}
+                          className="rounded-md border border-primary/50 bg-card p-2 shadow-card-rest"
+                        >
+                          <input
+                            autoFocus
+                            type="text"
+                            value={draftTaskTitle}
+                            onChange={(e) =>
+                              actions.setDraftTaskTitle(e.target.value)
+                            }
+                            onBlur={() => actions.commitAddTask(col.id, group.id)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Escape") {
+                                actions.cancelAddTask();
+                              }
+                            }}
+                            placeholder="输入任务标题，回车确认..."
+                            className="w-full bg-transparent text-xs text-foreground placeholder:text-muted-foreground/65 focus:outline-none"
+                          />
+                        </form>
+                      )}
+
+                      {!group.collapsed &&
+                        (groupTasks.length > 0 ? (
+                          groupTasks.map(renderTaskCard)
+                        ) : (
+                          <div
+                            onDragOver={(e) => {
+                              if (
+                                e.dataTransfer.types.includes(
+                                  "application/x-shibaplan-column"
+                                )
+                              ) {
+                                return;
+                              }
+                              e.preventDefault();
+                              e.stopPropagation();
+                            }}
+                            onDrop={(e) => {
+                              if (
+                                e.dataTransfer.types.includes(
+                                  "application/x-shibaplan-column"
+                                )
+                              ) {
+                                return;
+                              }
+                              e.preventDefault();
+                              e.stopPropagation();
+                              actions.dropOnGroup(e, col.id, group.id);
+                            }}
+                            className="flex h-9 items-center justify-center rounded-md border border-dashed border-border/50 text-[11px] text-muted-foreground/55 transition-colors hover:border-primary/40"
+                          >
+                            拖入卡片到此分组
+                          </div>
+                        ))}
+                    </div>
+                  );
+                })}
+              </>
+            )}
+          </div>
+        )}
+
+        {/* Bottom-Right Archive Icon Trigger */}
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            setArchiveHoverPos(null);
+            setShowArchive((v) => !v);
           }}
-          onContextMenu={(e) => {
-            if ((e.target as HTMLElement).closest("[data-kanban-card]")) {
-              return;
-            }
-            cardActions.openAreaContextMenu(e, {
-              kind: "column",
-              colId: col.id,
+          onMouseEnter={(e) => {
+            if (showArchive) return;
+            const rect = e.currentTarget.getBoundingClientRect();
+            const popW = 240;
+            setArchiveHoverPos({
+              left: Math.max(
+                10,
+                Math.min(rect.right - popW, window.innerWidth - popW - 10)
+              ),
+              bottom: window.innerHeight - rect.top + 8,
             });
           }}
-          className="flex-1 space-y-1.5 overflow-y-auto overscroll-contain pr-0.5"
+          onMouseLeave={() => setArchiveHoverPos(null)}
+          className={`absolute bottom-1.5 right-1.5 z-20 flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] transition-all duration-150 ${
+            showArchive
+              ? "bg-accent/85 text-foreground opacity-100"
+              : "bg-transparent text-muted-foreground/45 opacity-0 group-hover/boardcol:opacity-100 hover:bg-accent/55 hover:text-muted-foreground"
+          }`}
+          title={showArchive ? "返回看板任务" : "查看已归档任务"}
         >
-          {colTasks.length === 0 ? (
-            <div className="flex h-20 items-center justify-center rounded-md border border-dashed border-border/70 text-xs text-muted-foreground/60">
-              拖入卡片或点 + 新增
-            </div>
-          ) : (
-            colTasks.map((task) => {
-              const isBeingDragged = dragTaskId === task.id;
-              const insertPosition =
-                !isBeingDragged && dragOverSlot?.taskId === task.id
-                  ? dragOverSlot.position
-                  : null;
-              return (
-                <TaskCard
-                  key={task.id}
-                  task={task}
-                  colId={col.id}
-                  showNotes={showNotes}
-                  showImage={showImage}
-                  showEffort={showEffort}
-                  showDate={showDate}
-                  isFocusing={activeTaskId === task.id}
-                  isRenaming={renamingTaskId === task.id}
-                  isBeingDragged={isBeingDragged}
-                  insertPosition={insertPosition}
-                  isCollapsed={Boolean(collapsedCards[task.id])}
-                  expandedFolders={expandedFolders}
-                  folderFiles={folderFiles}
-                  loadingFolders={loadingFolders}
-                  locale={locale}
-                  t={t}
-                  actions={cardActions}
-                />
-              );
-            })
+          <History className="h-3.5 w-3.5" />
+          {archivedTasks.length > 0 && (
+            <span className="font-mono text-[10px] leading-none">
+              {archivedTasks.length}
+            </span>
           )}
-        </div>
+        </button>
+
+        {/* Hover Preview of Recently Archived Tasks */}
+        {!showArchive &&
+          archiveHoverPos &&
+          typeof document !== "undefined" &&
+          createPortal(
+            <div
+              style={{
+                left: archiveHoverPos.left,
+                bottom: archiveHoverPos.bottom,
+              }}
+              className="pointer-events-none fixed z-[9999] w-60 rounded-lg border border-border bg-popover/98 p-2 text-popover-foreground shadow-popover-soft backdrop-blur-md"
+            >
+              <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-foreground">
+                <span className="flex items-center gap-1.5">
+                  <History className="h-3 w-3 text-muted-foreground" />
+                  <span>最近归档</span>
+                </span>
+                <span className="font-mono text-[10px] text-muted-foreground">
+                  {archivedTasks.length}
+                </span>
+              </div>
+              {archivedTasks.length === 0 ? (
+                <p className="py-1 text-[11px] text-muted-foreground/70">
+                  暂无已归档任务
+                </p>
+              ) : (
+                <div className="space-y-1">
+                  {archivedTasks.slice(0, 5).map((task) => {
+                    const firstLine =
+                      task.title.split(/\r?\n/)[0]?.trim() || task.title;
+                    return (
+                      <div
+                        key={task.id}
+                        className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground"
+                      >
+                        <span className="min-w-0 flex-1 truncate line-through">
+                          {firstLine}
+                        </span>
+                        {task.completedAt && (
+                          <span className="shrink-0 font-mono text-[10px] opacity-65">
+                            {formatArchiveTime(task.completedAt)}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
+                  {archivedTasks.length > 5 && (
+                    <div className="pt-0.5 text-[10px] text-muted-foreground/70">
+                      还有 {archivedTasks.length - 5} 项，点击查看全部
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>,
+            document.body
+          )}
       </div>
       {gapHandle}
     </>
   );
 };
 
-/** Shallow prop compare, but compares `colTasks` element-wise. */
+/** Shallow prop compare, but compares task arrays element-wise. */
+function areTaskListsEqual(
+  a: TaskItem[] | undefined,
+  b: TaskItem[] | undefined
+): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 function areColumnPropsEqual(
   prev: KanbanColumnProps,
   next: KanbanColumnProps
 ): boolean {
   const keys = Object.keys(next) as (keyof KanbanColumnProps)[];
   for (const key of keys) {
-    if (key === "colTasks") continue;
+    if (
+      key === "colTasks" ||
+      key === "scheduleTodayTasks" ||
+      key === "scheduleWeekTasks"
+    ) {
+      continue;
+    }
     if (prev[key] !== next[key]) return false;
   }
-  const a = prev.colTasks;
-  const b = next.colTasks;
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
+  return (
+    areTaskListsEqual(prev.colTasks, next.colTasks) &&
+    areTaskListsEqual(prev.scheduleTodayTasks, next.scheduleTodayTasks) &&
+    areTaskListsEqual(prev.scheduleWeekTasks, next.scheduleWeekTasks)
+  );
 }
 
 export const KanbanColumn = React.memo(KanbanColumnImpl, areColumnPropsEqual);

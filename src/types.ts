@@ -17,12 +17,22 @@ export interface ColumnDisplayOptions {
   showDate?: boolean;
   showNotes?: boolean;
   showImage?: boolean;
+  minimal?: boolean;
+  showWeekTab?: boolean;
+}
+
+export interface ColumnGroup {
+  id: string;
+  title: string;
+  collapsed?: boolean;
 }
 
 export interface BoardColumn {
   id: string;
   title: string;
   color: string;
+  kind?: "normal" | "schedule";
+  pinned?: boolean;
   width?: number;
   gapAfter?: number;
   collapsed?: boolean;
@@ -30,6 +40,7 @@ export interface BoardColumn {
   x?: number;
   y?: number;
   display?: ColumnDisplayOptions;
+  groups?: ColumnGroup[];
 }
 
 export interface ProjectItem {
@@ -44,6 +55,7 @@ export interface TaskItem {
   title: string;
   notes?: string;
   columnId: string;
+  groupId?: string;
   role?: RoleType;
   projectId?: string;
   importance: 1 | 2 | 3;
@@ -106,6 +118,74 @@ export interface MemoFolder {
   createdAt: string;
 }
 
+export type MemoEditorMode = "edit" | "split" | "preview" | "outline" | "mindmap";
+export type MindMapLayout = "right" | "both" | "down";
+export type MindMapStyle = "mubu" | "card" | "minimal";
+
+export interface MindMapImageSource {
+  originType: "web" | "file" | "clipboard";
+  url?: string;
+  pageUrl?: string;
+  title?: string;
+  fileName?: string;
+  capturedAt?: string;
+}
+
+export interface MindMapCanvasImage {
+  id: string;
+  src: string;
+  alt?: string;
+  x: number;
+  y: number;
+  width: number;
+  aspectRatio?: number; // naturalWidth / naturalHeight
+  zIndex?: number;
+  source?: MindMapImageSource;
+  flipX?: boolean;
+  flipY?: boolean;
+  grayscale?: boolean;
+}
+
+export type MindMapGroupColor =
+  | "blue"
+  | "emerald"
+  | "amber"
+  | "violet"
+  | "rose"
+  | "slate";
+
+export interface MindMapGroup {
+  id: string;
+  title: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  color?: MindMapGroupColor;
+  zIndex?: number;
+}
+
+export type MindMapAnchor = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w";
+
+export type MindMapEndpointKind = "node" | "image";
+
+export interface MindMapConnection {
+  id: string;
+  fromKind: MindMapEndpointKind;
+  fromId: string;
+  fromAnchor: MindMapAnchor;
+  toKind: MindMapEndpointKind;
+  toId: string;
+  toAnchor: MindMapAnchor;
+  c1Offset?: { x: number; y: number };
+  c2Offset?: { x: number; y: number };
+  label?: string;
+  color?: string;
+  dashed?: boolean;
+  arrowEnd?: boolean;
+  arrowStart?: boolean;
+}
+
 export interface MemoItem {
   id: string;
   title: string;
@@ -115,6 +195,13 @@ export interface MemoItem {
   renewDays?: number; // e.g. 30 | 90 | 365
   dailyDate?: string; // YYYY-MM-DD (for daily notes)
   pinned?: boolean;
+  editorMode?: MemoEditorMode;
+  mindmapLayout?: MindMapLayout;
+  mindmapStyle?: MindMapStyle;
+  mindmapCanvasImages?: MindMapCanvasImage[];
+  mindmapConnections?: MindMapConnection[];
+  mindmapNodeOffsets?: Record<string, { dx: number; dy: number }>;
+  mindmapGroups?: MindMapGroup[];
   content: string;
   createdAt: string;
   updatedAt: string;
@@ -308,6 +395,11 @@ export interface AppSettings {
   accentColor?: string;
   enterToSave: boolean;
   columnGap?: number;
+  kanbanMinimalMode?: boolean;
+  kanbanAutoStack?: boolean;
+  kanbanMaxRows?: 2 | 3;
+  kanbanStackHeightMode?: "equal" | "auto";
+  scheduleColumnInitialized?: boolean;
   ai?: AIConfig;
   projectArchiveDirs?: ProjectArchiveDir[];
   projectDateMode?: ProjectDateMode;

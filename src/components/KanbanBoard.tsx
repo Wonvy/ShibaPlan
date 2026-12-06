@@ -1,22 +1,28 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
+  CalendarClock,
   CheckCircle2,
   Clock,
   Columns3,
   Kanban,
   LayoutGrid,
+  LayoutPanelTop,
+  Merge,
   Minus,
   Pause,
   Play,
   Plus,
+  Rows3,
   Scan,
+  SeparatorHorizontal,
   X,
 } from "lucide-react";
 import {
   BoardColumn,
   COLUMN_COLORS,
   ColumnDisplayOptions,
+  ColumnGroup,
   EFFORT_MINUTES,
   EffortSize,
   TaskItem,
@@ -37,6 +43,9 @@ import {
   AreaMenuState,
   InsertPosition,
   formatClock,
+  getDefaultThisWeekDateStr,
+  getLocalTodayStr,
+  getLocalWeekBounds,
 } from "./kanban/constants";
 import { useStableCallback } from "./kanban/useStableCallback";
 import {
@@ -75,6 +84,7 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
   const stableT = useStableCallback(t);
   const [boardTab, setBoardTab] = useState<"all" | "done">("all");
   const [layoutMode, setLayoutMode] = useState<"row" | "canvas">("row");
+  const [scheduleTab, setScheduleTab] = useState<"today" | "week">("today");
 
   // Keep latest workspace & onUpdate in refs so callbacks stay referentially stable
   const workspaceRef = useRef(workspace);
@@ -116,6 +126,23 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
       columns: ws.columns.map((c) =>
         c.id === colId ? { ...c, collapsed: !c.collapsed } : c
       ),
+    });
+  });
+
+  const toggleColumnPin = useStableCallback((colId: string) => {
+    const ws = workspaceRef.current;
+    const target = ws.columns.find((c) => c.id === colId);
+    if (!target) return;
+    const nextPinned = !target.pinned;
+    const updated = ws.columns.map((c) =>
+      c.id === colId ? { ...c, pinned: nextPinned || undefined } : c
+    );
+    // Keep pinned columns grouped cleanly on the left edge
+    const pinnedCols = updated.filter((c) => c.pinned);
+    const unpinnedCols = updated.filter((c) => !c.pinned);
+    onUpdateRef.current({
+      ...ws,
+      columns: [...pinnedCols, ...unpinnedCols],
     });
   });
 
@@ -435,7 +462,7 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
       setColContextMenu(null);
       const menuW = 228;
       const menuH =
-        menu.kind === "card" ? (menu.linkUrl ? 380 : 345) : 180;
+        menu.kind === "card" ? (menu.linkUrl ? 480 : 450) : 250;
       const x = Math.min(e.clientX, window.innerWidth - menuW - 12);
       const y = Math.min(e.clientY, window.innerHeight - menuH - 12);
       setAreaContextMenu({ ...menu, x, y });
@@ -587,7 +614,10 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
         ...ws,
         columns: ws.columns.map((c) => {
           if (c.id !== colId) return c;
-          const current = c.display?.[key] ?? true;
+          const current =
+            key === "minimal"
+              ? c.display?.minimal ?? Boolean(ws.settings.kanbanMinimalMode)
+              : c.display?.[key] ?? true;
           return {
             ...c,
             display: {
@@ -596,6 +626,499 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
             },
           };
         }),
+      });
+    }
+  );
+
+  const globalMinimalMode = Boolean(workspace.settings.kanbanMinimalMode);
+  const autoStackEnabled = Boolean(workspace.settings.kanbanAutoStack);
+  const autoStackMaxRows: 2 | 3 =
+    workspace.settings.kanbanMaxRows === 3 ? 3 : 2;
+  const stackHeightMode: "equal" | "auto" =
+    workspace.settings.kanbanStackHeightMode === "auto" ? "auto" : "equal";
+
+  const [autoStackMenuOpen, setAutoStackMenuOpen] = useState(false);
+  const autoStackMenuTimerRef = useRef<number | null>(null);
+
+  const openAutoStackMenu = useCallback(() => {
+    if (autoStackMenuTimerRef.current !== null) {
+      window.clearTimeout(autoStackMenuTimerRef.current);
+      autoStackMenuTimerRef.current = null;
+    }
+    setAutoStackMenuOpen(true);
+  }, []);
+
+  const closeAutoStackMenuDelayed = useCallback(() => {
+    if (autoStackMenuTimerRef.current !== null) {
+      window.clearTimeout(autoStackMenuTimerRef.current);
+    }
+    autoStackMenuTimerRef.current = window.setTimeout(() => {
+      autoStackMenuTimerRef.current = null;
+      setAutoStackMenuOpen(false);
+    }, 160);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (autoStackMenuTimerRef.current !== null) {
+        window.clearTimeout(autoStackMenuTimerRef.current);
+      }
+    };
+  }, []);
+
+  const toggleAutoStack = useStableCallback(() => {
+    const ws = workspaceRef.current;
+    onUpdateRef.current({
+      ...ws,
+      settings: {
+        ...ws.settings,
+        kanbanAutoStack: !ws.settings.kanbanAutoStack,
+      },
+    });
+  });
+
+  const setAutoStackMaxRows = useStableCallback((rows: 2 | 3) => {
+    const ws = workspaceRef.current;
+    onUpdateRef.current({
+      ...ws,
+      settings: {
+        ...ws.settings,
+        kanbanAutoStack: true,
+        kanbanMaxRows: rows,
+      },
+    });
+  });
+
+  const setStackHeightMode = useStableCallback((mode: "equal" | "auto") => {
+    const ws = workspaceRef.current;
+    onUpdateRef.current({
+      ...ws,
+      settings: {
+        ...ws.settings,
+        kanbanAutoStack: true,
+        kanbanStackHeightMode: mode,
+      },
+    });
+  });
+
+  const toggleGlobalMinimalMode = useStableCallback(() => {
+    const ws = workspaceRef.current;
+    const nextMinimal = !ws.settings.kanbanMinimalMode;
+    onUpdateRef.current({
+      ...ws,
+      settings: {
+        ...ws.settings,
+        kanbanMinimalMode: nextMinimal,
+      },
+      // Clear per-column minimal overrides so the global toggle applies uniformly
+      columns: ws.columns.map((c) => {
+        if (c.display?.minimal === undefined) return c;
+        const { minimal: _removed, ...restDisplay } = c.display;
+        return {
+          ...c,
+          display: Object.keys(restDisplay).length > 0 ? restDisplay : undefined,
+        };
+      }),
+    });
+  });
+
+  const toggleColumnMinimal = useStableCallback((colId: string) => {
+    toggleColumnDisplay(colId, "minimal");
+  });
+
+  const toggleColumnWeekTab = useStableCallback((colId: string) => {
+    toggleColumnDisplay(colId, "showWeekTab");
+  });
+
+  const hasScheduleColumn = useMemo(
+    () => workspace.columns.some((c) => c.kind === "schedule"),
+    [workspace.columns]
+  );
+
+  // Auto-add the modular Schedule (Today / This Week) column once on first launch;
+  // once initialized, deleting it keeps it deleted unless the user explicitly re-adds it.
+  useEffect(() => {
+    if (workspace.settings.scheduleColumnInitialized) return;
+    const ws = workspaceRef.current;
+    if (ws.columns.some((c) => c.kind === "schedule")) {
+      onUpdateRef.current({
+        ...ws,
+        settings: {
+          ...ws.settings,
+          scheduleColumnInitialized: true,
+        },
+      });
+      return;
+    }
+    const scheduleCol: BoardColumn = {
+      id: uid("col"),
+      title: stableT("kanban.scheduleColumnTitle"),
+      color: "#38bdf8",
+      kind: "schedule",
+      display: { showWeekTab: true },
+    };
+    onUpdateRef.current({
+      ...ws,
+      columns: [scheduleCol, ...ws.columns],
+      settings: {
+        ...ws.settings,
+        scheduleColumnInitialized: true,
+      },
+    });
+  }, [workspace.settings.scheduleColumnInitialized, stableT]);
+
+  const handleAddScheduleColumn = useStableCallback(() => {
+    const ws = workspaceRef.current;
+    if (ws.columns.some((c) => c.kind === "schedule")) return;
+    const scheduleCol: BoardColumn = {
+      id: uid("col"),
+      title: stableT("kanban.scheduleColumnTitle"),
+      color: "#38bdf8",
+      kind: "schedule",
+      display: { showWeekTab: true },
+    };
+    onUpdateRef.current({
+      ...ws,
+      columns: [scheduleCol, ...ws.columns],
+      settings: {
+        ...ws.settings,
+        scheduleColumnInitialized: true,
+      },
+    });
+  });
+
+  // Multi-select & Merge state (ordered array to preserve exact selection order)
+  const [multiSelectMode, setMultiSelectMode] = useState(false);
+  const [selectedTaskIds, setSelectedTaskIds] = useState<string[]>([]);
+  const lastSelectedTaskIdRef = useRef<string | null>(null);
+
+  const selectedTaskOrder = useMemo(() => {
+    const map = new Map<string, number>();
+    selectedTaskIds.forEach((id, idx) => map.set(id, idx + 1));
+    return map;
+  }, [selectedTaskIds]);
+
+  // Group inline editing state
+  const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
+  const finishEditingGroup = useCallback(() => setEditingGroupId(null), []);
+
+  const clearSelection = useCallback(() => {
+    setSelectedTaskIds([]);
+    setMultiSelectMode(false);
+    lastSelectedTaskIdRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    if (selectedTaskIds.length === 0 && !multiSelectMode) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      const active = document.activeElement;
+      if (
+        active &&
+        (active.tagName === "INPUT" ||
+          active.tagName === "TEXTAREA" ||
+          (active as HTMLElement).isContentEditable)
+      ) {
+        return;
+      }
+      clearSelection();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selectedTaskIds.length, multiSelectMode, clearSelection]);
+
+  const getRenderedColumnTasks = (ws: WorkspaceData, colId: string): TaskItem[] => {
+    const col = ws.columns.find((c) => c.id === colId);
+    const colTasks = ws.tasks.filter((item) => item.columnId === colId);
+    const groups = col?.groups ?? [];
+    if (groups.length === 0) return colTasks;
+    const validGroupIds = new Set(groups.map((g) => g.id));
+    const ordered: TaskItem[] = colTasks.filter(
+      (item) => !item.groupId || !validGroupIds.has(item.groupId)
+    );
+    for (const grp of groups) {
+      ordered.push(...colTasks.filter((item) => item.groupId === grp.id));
+    }
+    return ordered;
+  };
+
+  const handleSelectCard = useStableCallback(
+    (task: TaskItem, e: React.MouseEvent) => {
+      const ws = workspaceRef.current;
+      if (e.shiftKey && lastSelectedTaskIdRef.current) {
+        const lastTask = ws.tasks.find(
+          (t) => t.id === lastSelectedTaskIdRef.current
+        );
+        if (lastTask && lastTask.columnId === task.columnId) {
+          const ordered = getRenderedColumnTasks(ws, task.columnId);
+          const idxA = ordered.findIndex((t) => t.id === lastTask.id);
+          const idxB = ordered.findIndex((t) => t.id === task.id);
+          if (idxA >= 0 && idxB >= 0) {
+            const step = idxA <= idxB ? 1 : -1;
+            const rangeIds: string[] = [];
+            for (let i = idxA; step > 0 ? i <= idxB : i >= idxB; i += step) {
+              rangeIds.push(ordered[i].id);
+            }
+            setSelectedTaskIds((prev) => {
+              const existing = new Set(prev);
+              const next = [...prev];
+              for (const id of rangeIds) {
+                if (!existing.has(id)) {
+                  existing.add(id);
+                  next.push(id);
+                }
+              }
+              return next;
+            });
+            lastSelectedTaskIdRef.current = task.id;
+            return;
+          }
+        }
+      }
+      setSelectedTaskIds((prev) =>
+        prev.includes(task.id)
+          ? prev.filter((id) => id !== task.id)
+          : [...prev, task.id]
+      );
+      lastSelectedTaskIdRef.current = task.id;
+    }
+  );
+
+  const toggleSelectTask = useStableCallback((task: TaskItem) => {
+    setSelectedTaskIds((prev) =>
+      prev.includes(task.id)
+        ? prev.filter((id) => id !== task.id)
+        : [...prev, task.id]
+    );
+    lastSelectedTaskIdRef.current = task.id;
+  });
+
+  const mergeSelectedTasksIntoOne = useStableCallback(() => {
+    const ws = workspaceRef.current;
+    const taskById = new Map(ws.tasks.map((t) => [t.id, t]));
+    const orderedTasks = selectedTaskIds
+      .map((id) => taskById.get(id))
+      .filter((t): t is TaskItem => Boolean(t));
+
+    if (orderedTasks.length < 2) return;
+
+    const primary = orderedTasks[0];
+    const removeIds = new Set(orderedTasks.slice(1).map((t) => t.id));
+
+    const mergedTitle = orderedTasks
+      .map((t, idx) => `${idx + 1}. ${t.title.trim()}`)
+      .join("\n");
+
+    const noteParts = orderedTasks
+      .map((t, idx) =>
+        t.notes && t.notes.trim() ? `${idx + 1}. ${t.notes.trim()}` : null
+      )
+      .filter((n): n is string => Boolean(n));
+    const mergedNotes = noteParts.length > 0 ? noteParts.join("\n") : undefined;
+
+    let mergedAttachments = getTaskAttachments(primary);
+    for (const other of orderedTasks.slice(1)) {
+      const otherAtts = getTaskAttachments(other);
+      if (otherAtts.length > 0) {
+        mergedAttachments = mergeTaskAttachments(mergedAttachments, otherAtts);
+      }
+    }
+
+    const totalEstimated = orderedTasks.reduce(
+      (sum, t) => sum + (t.estimatedMinutes || 0),
+      0
+    );
+    const totalActual = orderedTasks.reduce(
+      (sum, t) => sum + (t.actualMinutes || 0),
+      0
+    );
+    const maxImportance = Math.max(
+      ...orderedTasks.map((t) => t.importance)
+    ) as 1 | 2 | 3;
+    const firstPriorityColor = orderedTasks.find(
+      (t) => t.priorityColor
+    )?.priorityColor;
+    const firstImage = orderedTasks.find((t) => t.imagePreview);
+
+    const mergedTask: TaskItem = {
+      ...primary,
+      title: mergedTitle,
+      notes: mergedNotes,
+      importance: maxImportance,
+      priorityColor: firstPriorityColor,
+      estimatedMinutes: totalEstimated || primary.estimatedMinutes,
+      actualMinutes: totalActual,
+      attachments: mergedAttachments.length > 0 ? mergedAttachments : undefined,
+      imagePreview: firstImage?.imagePreview,
+      imagePath: firstImage?.imagePath,
+    };
+
+    const nextTasks = ws.tasks
+      .filter((t) => !removeIds.has(t.id))
+      .map((t) => (t.id === primary.id ? mergedTask : t));
+
+    onUpdateRef.current({
+      ...ws,
+      tasks: nextTasks,
+    });
+    clearSelection();
+  });
+
+  // Column Group & Divider handlers
+  const addColumnGroup = useStableCallback((colId: string) => {
+    const ws = workspaceRef.current;
+    const newGroup: ColumnGroup = {
+      id: uid("grp"),
+      title: "",
+    };
+    onUpdateRef.current({
+      ...ws,
+      columns: ws.columns.map((c) =>
+        c.id === colId ? { ...c, groups: [...(c.groups ?? []), newGroup] } : c
+      ),
+    });
+    setEditingGroupId(newGroup.id);
+  });
+
+  const insertDividerAboveTask = useStableCallback((task: TaskItem) => {
+    const ws = workspaceRef.current;
+    const col = ws.columns.find((c) => c.id === task.columnId);
+    if (!col) return;
+    const existingGroups = col.groups ?? [];
+    const validGroupIds = new Set(existingGroups.map((g) => g.id));
+    const currentGroupId =
+      task.groupId && validGroupIds.has(task.groupId) ? task.groupId : undefined;
+
+    const sameBucketTasks = ws.tasks.filter((t) => {
+      if (t.columnId !== col.id) return false;
+      const gId = t.groupId && validGroupIds.has(t.groupId) ? t.groupId : undefined;
+      return gId === currentGroupId;
+    });
+    const splitIdx = sameBucketTasks.findIndex((t) => t.id === task.id);
+    if (splitIdx < 0) return;
+
+    const tasksToMove = new Set(
+      sameBucketTasks.slice(splitIdx).map((t) => t.id)
+    );
+    const newGroup: ColumnGroup = {
+      id: uid("grp"),
+      title: "",
+    };
+
+    const nextGroups = [...existingGroups];
+    if (currentGroupId) {
+      const grpIdx = nextGroups.findIndex((g) => g.id === currentGroupId);
+      nextGroups.splice(grpIdx + 1, 0, newGroup);
+    } else {
+      nextGroups.unshift(newGroup);
+    }
+
+    onUpdateRef.current({
+      ...ws,
+      columns: ws.columns.map((c) =>
+        c.id === col.id ? { ...c, groups: nextGroups } : c
+      ),
+      tasks: ws.tasks.map((t) =>
+        tasksToMove.has(t.id) ? { ...t, groupId: newGroup.id } : t
+      ),
+    });
+    setEditingGroupId(newGroup.id);
+  });
+
+  const groupSelectedTasks = useStableCallback(() => {
+    const ws = workspaceRef.current;
+    if (selectedTaskIds.length === 0) return;
+    const selectedSet = new Set(selectedTaskIds);
+    const firstSelected = ws.tasks.find((t) => t.id === selectedTaskIds[0]);
+    if (!firstSelected) return;
+    const targetColId = firstSelected.columnId;
+    const newGroup: ColumnGroup = {
+      id: uid("grp"),
+      title: "",
+    };
+    onUpdateRef.current({
+      ...ws,
+      columns: ws.columns.map((c) =>
+        c.id === targetColId
+          ? { ...c, groups: [...(c.groups ?? []), newGroup] }
+          : c
+      ),
+      tasks: ws.tasks.map((t) =>
+        selectedSet.has(t.id)
+          ? { ...t, columnId: targetColId, groupId: newGroup.id }
+          : t
+      ),
+    });
+    clearSelection();
+    setEditingGroupId(newGroup.id);
+  });
+
+  const renameGroup = useStableCallback(
+    (colId: string, groupId: string, title: string) => {
+      const ws = workspaceRef.current;
+      onUpdateRef.current({
+        ...ws,
+        columns: ws.columns.map((c) =>
+          c.id === colId
+            ? {
+                ...c,
+                groups: (c.groups ?? []).map((g) =>
+                  g.id === groupId ? { ...g, title } : g
+                ),
+              }
+            : c
+        ),
+      });
+    }
+  );
+
+  const toggleGroupCollapse = useStableCallback(
+    (colId: string, groupId: string) => {
+      const ws = workspaceRef.current;
+      onUpdateRef.current({
+        ...ws,
+        columns: ws.columns.map((c) =>
+          c.id === colId
+            ? {
+                ...c,
+                groups: (c.groups ?? []).map((g) =>
+                  g.id === groupId ? { ...g, collapsed: !g.collapsed } : g
+                ),
+              }
+            : c
+        ),
+      });
+    }
+  );
+
+  const deleteGroup = useStableCallback((colId: string, groupId: string) => {
+    const ws = workspaceRef.current;
+    onUpdateRef.current({
+      ...ws,
+      columns: ws.columns.map((c) =>
+        c.id === colId
+          ? {
+              ...c,
+              groups: (c.groups ?? []).filter((g) => g.id !== groupId),
+            }
+          : c
+      ),
+      tasks: ws.tasks.map((t) =>
+        t.columnId === colId && t.groupId === groupId
+          ? { ...t, groupId: undefined }
+          : t
+      ),
+    });
+  });
+
+  const moveTaskToGroup = useStableCallback(
+    (task: TaskItem, groupId: string | undefined) => {
+      const ws = workspaceRef.current;
+      onUpdateRef.current({
+        ...ws,
+        tasks: ws.tasks.map((t) =>
+          t.id === task.id ? { ...t, groupId } : t
+        ),
       });
     }
   );
@@ -614,6 +1137,7 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
 
   // Row-mode column drag reorder & interactive gap resize state
   const [dragColId, setDragColId] = useState<string | null>(null);
+  const dragColIdRef = useRef<string | null>(null);
   const [dragOverColSlot, setDragOverColSlot] = useState<{
     colId: string;
     side: "left" | "right";
@@ -674,7 +1198,10 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
     (e: React.DragEvent, targetColId: string, side: "left" | "right") => {
       const ws = workspaceRef.current;
       const sourceId =
-        dragColId || e.dataTransfer.getData("application/x-shibaplan-column");
+        dragColIdRef.current ||
+        dragColId ||
+        e.dataTransfer.getData("application/x-shibaplan-column");
+      dragColIdRef.current = null;
       setDragColId(null);
       setDragOverColSlot(null);
       if (!sourceId || sourceId === targetColId) return;
@@ -784,6 +1311,7 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
 
   // Inline add task state
   const [addingTaskColId, setAddingTaskColId] = useState<string | null>(null);
+  const [addingTaskGroupId, setAddingTaskGroupId] = useState<string | null>(null);
   const [draftTaskTitle, setDraftTaskTitle] = useState("");
 
   // Drag & Drop state
@@ -1010,15 +1538,19 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
     null
   );
 
-  // Inline card rename state
-  const [renamingTaskId, setRenamingTaskId] = useState<string | null>(null);
+  // Inline card rename state (includes colId so schedule-column cards rename in place)
+  const [renamingTarget, setRenamingTarget] = useState<{
+    taskId: string;
+    colId: string;
+  } | null>(null);
+  const renamingTaskId = renamingTarget?.taskId ?? null;
 
-  const startRenameTask = useCallback((task: TaskItem) => {
-    setRenamingTaskId(task.id);
+  const startRenameTask = useCallback((task: TaskItem, colId: string) => {
+    setRenamingTarget({ taskId: task.id, colId });
   }, []);
 
   const cancelRenameTask = useCallback(() => {
-    setRenamingTaskId(null);
+    setRenamingTarget(null);
   }, []);
 
   const commitRenameTask = useStableCallback(
@@ -1036,7 +1568,7 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
           });
         }
       }
-      setRenamingTaskId(null);
+      setRenamingTarget(null);
     }
   );
 
@@ -1058,11 +1590,19 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
   const handleCreateTaskFromModal = useStableCallback(
     (colId: string, fields: TaskEditFields) => {
       const ws = workspaceRef.current;
+      const targetCol = ws.columns.find((c) => c.id === colId);
+      const isScheduleTarget = targetCol?.kind === "schedule";
+      const activeSchedTab =
+        (targetCol?.display?.showWeekTab ?? true) ? scheduleTab : "today";
+      const defaultScheduleDate =
+        activeSchedTab === "week"
+          ? getDefaultThisWeekDateStr()
+          : getLocalTodayStr();
       const newTask: TaskItem = {
         id: uid("task"),
         title: fields.title,
         notes: fields.notes,
-        dueDate: fields.dueDate,
+        dueDate: fields.dueDate || (isScheduleTarget ? defaultScheduleDate : undefined),
         startTime: fields.startTime,
         imagePreview: fields.imagePreview,
         attachments: fields.attachments,
@@ -1284,6 +1824,43 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
     return map;
   }, [workspace.tasks]);
 
+  // Auto-aggregated Today & This Week tasks pulled from scheduled dueDates
+  const { scheduleTodayTasks, scheduleWeekTasks } = useMemo(() => {
+    const today = getLocalTodayStr();
+    const { start: weekStart, end: weekEnd } = getLocalWeekBounds();
+    const todayList: TaskItem[] = [];
+    const weekList: TaskItem[] = [];
+
+    for (const task of workspace.tasks) {
+      if (!task.dueDate) continue;
+      if (task.dueDate === today) {
+        todayList.push(task);
+      } else if (task.dueDate >= weekStart && task.dueDate <= weekEnd) {
+        weekList.push(task);
+      }
+    }
+
+    const sortScheduled = (a: TaskItem, b: TaskItem) => {
+      const doneA = a.status === "done" ? 1 : 0;
+      const doneB = b.status === "done" ? 1 : 0;
+      if (doneA !== doneB) return doneA - doneB;
+      if (a.dueDate !== b.dueDate) {
+        return (a.dueDate ?? "").localeCompare(b.dueDate ?? "");
+      }
+      if (a.startTime && b.startTime) {
+        return a.startTime.localeCompare(b.startTime);
+      }
+      if (a.startTime) return -1;
+      if (b.startTime) return 1;
+      return b.importance - a.importance;
+    };
+
+    todayList.sort(sortScheduled);
+    weekList.sort(sortScheduled);
+
+    return { scheduleTodayTasks: todayList, scheduleWeekTasks: weekList };
+  }, [workspace.tasks]);
+
   const handleCreateColumn = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const title = newColTitle.trim();
@@ -1322,24 +1899,52 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
 
   const handleDeleteColumn = useStableCallback((colId: string) => {
     const ws = workspaceRef.current;
+    const targetCol = ws.columns.find((c) => c.id === colId);
+    const remainingCols = ws.columns.filter((c) => c.id !== colId);
+    if (targetCol?.kind === "schedule") {
+      // Deleting the modular schedule column never deletes tasks;
+      // reassign any tasks created directly in it to the first normal column if available.
+      const fallbackColId = remainingCols.find((c) => c.kind !== "schedule")?.id;
+      onUpdateRef.current({
+        ...ws,
+        columns: remainingCols,
+        tasks: ws.tasks.map((t) =>
+          t.columnId === colId && fallbackColId
+            ? { ...t, columnId: fallbackColId }
+            : t
+        ),
+      });
+      return;
+    }
     onUpdateRef.current({
       ...ws,
-      columns: ws.columns.filter((c) => c.id !== colId),
+      columns: remainingCols,
       tasks: ws.tasks.filter((t) => t.columnId !== colId),
     });
   });
 
-  const handleAddTask = useStableCallback((colId: string) => {
+  const handleAddTask = useStableCallback((colId: string, groupId?: string) => {
     const title = draftTaskTitle.trim();
     if (!title) {
       setAddingTaskColId(null);
+      setAddingTaskGroupId(null);
       return;
     }
     const ws = workspaceRef.current;
+    const targetCol = ws.columns.find((c) => c.id === colId);
+    const isScheduleTarget = targetCol?.kind === "schedule";
+    const activeSchedTab =
+      (targetCol?.display?.showWeekTab ?? true) ? scheduleTab : "today";
+    const defaultScheduleDate =
+      activeSchedTab === "week"
+        ? getDefaultThisWeekDateStr()
+        : getLocalTodayStr();
     const newTask: TaskItem = {
       id: uid("task"),
       title,
       columnId: colId,
+      groupId: groupId || undefined,
+      dueDate: isScheduleTarget ? defaultScheduleDate : undefined,
       importance: 2,
       effort: "S",
       estimatedMinutes: EFFORT_MINUTES.S,
@@ -1353,6 +1958,7 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
     });
     setDraftTaskTitle("");
     setAddingTaskColId(null);
+    setAddingTaskGroupId(null);
   });
 
   const commitFocus = useStableCallback((task: TaskItem, markDone: boolean) => {
@@ -1664,26 +2270,111 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
       const dragged = ws.tasks.find((t) => t.id === activeDragId);
       if (!dragged) return;
 
-      const remaining = ws.tasks.filter((t) => t.id !== activeDragId);
-      const updatedDragged: TaskItem = { ...dragged, columnId: targetColId };
+      const targetCol = ws.columns.find((c) => c.id === targetColId);
+      // Dropping cards onto the modular Schedule column schedules them for the active tab (Today or This Week)
+      // while preserving their original project column!
+      if (targetCol?.kind === "schedule") {
+        const selectedSet = new Set(selectedTaskIds);
+        const movingIds =
+          selectedSet.has(activeDragId) && selectedSet.size > 1
+            ? selectedSet
+            : new Set([activeDragId]);
+        const activeSchedTab =
+          (targetCol.display?.showWeekTab ?? true) ? scheduleTab : "today";
+        const droppedOnTask = targetTaskId
+          ? ws.tasks.find((t) => t.id === targetTaskId)
+          : undefined;
+        const targetDueDate =
+          activeSchedTab === "week"
+            ? droppedOnTask?.dueDate && droppedOnTask.dueDate !== getLocalTodayStr()
+              ? droppedOnTask.dueDate
+              : getDefaultThisWeekDateStr()
+            : getLocalTodayStr();
+        onUpdateRef.current({
+          ...ws,
+          tasks: ws.tasks.map((t) =>
+            movingIds.has(t.id) ? { ...t, dueDate: targetDueDate } : t
+          ),
+        });
+        setDragTaskId(null);
+        setDragOverColId(null);
+        setDragOverSlot(null);
+        return;
+      }
+
+      const targetTask = targetTaskId
+        ? ws.tasks.find((t) => t.id === targetTaskId)
+        : undefined;
+      const targetGroupId = targetTask ? targetTask.groupId : undefined;
+
+      // If dragging a card that is part of a multi-selection, move all selected cards together
+      const selectedSet = new Set(selectedTaskIds);
+      const movingIds =
+        selectedSet.has(activeDragId) && selectedSet.size > 1
+          ? selectedSet
+          : new Set([activeDragId]);
+
+      const movingTasks = ws.tasks
+        .filter((t) => movingIds.has(t.id))
+        .map((t) => ({
+          ...t,
+          columnId: targetColId,
+          groupId: targetTaskId
+            ? targetGroupId
+            : t.columnId === targetColId
+            ? t.groupId
+            : undefined,
+        }));
+      const remaining = ws.tasks.filter((t) => !movingIds.has(t.id));
 
       let nextTasks: TaskItem[];
-      if (targetTaskId && targetTaskId !== activeDragId) {
+      if (targetTaskId && !movingIds.has(targetTaskId)) {
         const idx = remaining.findIndex((t) => t.id === targetTaskId);
         if (idx >= 0) {
           const insertAt = position === "after" ? idx + 1 : idx;
           nextTasks = [
             ...remaining.slice(0, insertAt),
-            updatedDragged,
+            ...movingTasks,
             ...remaining.slice(insertAt),
           ];
         } else {
-          nextTasks = [...remaining, updatedDragged];
+          nextTasks = [...remaining, ...movingTasks];
         }
       } else {
-        nextTasks = [...remaining, updatedDragged];
+        nextTasks = [...remaining, ...movingTasks];
       }
 
+      onUpdateRef.current({
+        ...ws,
+        tasks: nextTasks,
+      });
+      setDragTaskId(null);
+      setDragOverColId(null);
+      setDragOverSlot(null);
+    }
+  );
+
+  const dropOnGroup = useStableCallback(
+    (e: React.DragEvent, targetColId: string, groupId: string) => {
+      const ws = workspaceRef.current;
+      const activeDragId =
+        dragTaskId || e.dataTransfer.getData("application/x-shibaplan-task");
+      if (!activeDragId) {
+        // Fallback to standard drop (e.g., idea or OS file)
+        handleDrop(e, targetColId);
+        return;
+      }
+      const selectedSet = new Set(selectedTaskIds);
+      const movingIds =
+        selectedSet.has(activeDragId) && selectedSet.size > 1
+          ? selectedSet
+          : new Set([activeDragId]);
+
+      const nextTasks = ws.tasks.map((t) =>
+        movingIds.has(t.id)
+          ? { ...t, columnId: targetColId, groupId }
+          : t
+      );
       onUpdateRef.current({
         ...ws,
         tasks: nextTasks,
@@ -1709,6 +2400,13 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
 
   const cardDragOver = useCallback(
     (e: React.DragEvent<HTMLDivElement>, colId: string, taskId: string) => {
+      // Do not intercept column reordering drags — let them bubble to KanbanColumn
+      if (
+        dragColIdRef.current ||
+        e.dataTransfer.types.includes("application/x-shibaplan-column")
+      ) {
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       const rect = e.currentTarget.getBoundingClientRect();
@@ -1726,6 +2424,13 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
 
   const cardDrop = useStableCallback(
     (e: React.DragEvent<HTMLDivElement>, colId: string, taskId: string) => {
+      // Let column reorder drops bubble up to KanbanColumn
+      if (
+        dragColIdRef.current ||
+        e.dataTransfer.types.includes("application/x-shibaplan-column")
+      ) {
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       const rect = e.currentTarget.getBoundingClientRect();
@@ -1763,6 +2468,7 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
       startFocus: handleStartFocus,
       toggleStar,
       requestDelete: requestDeleteTask,
+      onSelectCard: handleSelectCard,
     }),
     [
       openAreaContextMenu,
@@ -1787,17 +2493,21 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
       handleStartFocus,
       toggleStar,
       requestDeleteTask,
+      handleSelectCard,
     ]
   );
 
   // Referentially stable action bundle passed to every KanbanColumn
   const beginColumnDrag = useCallback((e: React.DragEvent, colId: string) => {
     e.dataTransfer.setData("application/x-shibaplan-column", colId);
+    e.dataTransfer.setData("text/plain", colId);
     e.dataTransfer.effectAllowed = "move";
+    dragColIdRef.current = colId;
     setDragColId(colId);
   }, []);
 
   const endColumnDrag = useCallback(() => {
+    dragColIdRef.current = null;
     setDragColId(null);
     setDragOverColSlot(null);
   }, []);
@@ -1817,12 +2527,20 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
       e.preventDefault();
       if (
         layoutMode === "row" &&
-        (dragColId ||
+        (dragColIdRef.current ||
+          dragColId ||
           e.dataTransfer.types.includes("application/x-shibaplan-column"))
       ) {
+        e.dataTransfer.dropEffect = "move";
         const rect = e.currentTarget.getBoundingClientRect();
-        const side: "left" | "right" =
-          e.clientX > rect.left + rect.width / 2 ? "right" : "left";
+        const isStackedTarget = stackedColIdSet.has(colId);
+        const side: "left" | "right" = isStackedTarget
+          ? e.clientY > rect.top + rect.height / 2
+            ? "right"
+            : "left"
+          : e.clientX > rect.left + rect.width / 2
+          ? "right"
+          : "left";
         setDragOverColSlot((prev) =>
           prev && prev.colId === colId && prev.side === side
             ? prev
@@ -1834,21 +2552,34 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
     }
   );
 
-  const columnDragLeave = useCallback((colId: string) => {
-    setDragOverColId((prev) => (prev === colId ? null : prev));
-    setDragOverColSlot((prev) => (prev?.colId === colId ? null : prev));
-  }, []);
+  const columnDragLeave = useCallback(
+    (e: React.DragEvent<HTMLDivElement>, colId: string) => {
+      const related = e.relatedTarget as Node | null;
+      if (related && e.currentTarget.contains(related)) return;
+      setDragOverColId((prev) => (prev === colId ? null : prev));
+      setDragOverColSlot((prev) => (prev?.colId === colId ? null : prev));
+    },
+    []
+  );
 
   const columnDrop = useStableCallback(
     (e: React.DragEvent<HTMLDivElement>, colId: string) => {
       e.preventDefault();
       if (
         layoutMode === "row" &&
-        (dragColId || e.dataTransfer.getData("application/x-shibaplan-column"))
+        (dragColIdRef.current ||
+          dragColId ||
+          e.dataTransfer.types.includes("application/x-shibaplan-column"))
       ) {
         const rect = e.currentTarget.getBoundingClientRect();
-        const side: "left" | "right" =
-          e.clientX > rect.left + rect.width / 2 ? "right" : "left";
+        const isStackedTarget = stackedColIdSet.has(colId);
+        const side: "left" | "right" = isStackedTarget
+          ? e.clientY > rect.top + rect.height / 2
+            ? "right"
+            : "left"
+          : e.clientX > rect.left + rect.width / 2
+          ? "right"
+          : "left";
         handleColumnReorderDrop(e, colId, side);
         return;
       }
@@ -1856,11 +2587,52 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
     }
   );
 
+  const gapDragOver = useStableCallback(
+    (e: React.DragEvent<HTMLDivElement>, afterColId: string) => {
+      if (
+        layoutMode !== "row" ||
+        !(
+          dragColIdRef.current ||
+          dragColId ||
+          e.dataTransfer.types.includes("application/x-shibaplan-column")
+        )
+      ) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      e.dataTransfer.dropEffect = "move";
+      setDragOverColSlot((prev) =>
+        prev && prev.colId === afterColId && prev.side === "right"
+          ? prev
+          : { colId: afterColId, side: "right" }
+      );
+    }
+  );
+
+  const gapDrop = useStableCallback(
+    (e: React.DragEvent<HTMLDivElement>, afterColId: string) => {
+      if (
+        layoutMode !== "row" ||
+        !(
+          dragColIdRef.current ||
+          dragColId ||
+          e.dataTransfer.types.includes("application/x-shibaplan-column")
+        )
+      ) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      handleColumnReorderDrop(e, afterColId, "right");
+    }
+  );
+
   const openColumnHeaderMenu = useCallback(
     (e: React.MouseEvent, colId: string) => {
       e.preventDefault();
-      const menuW = 176;
-      const menuH = 220;
+      const menuW = 184;
+      const menuH = 360;
       const x = Math.min(e.clientX, window.innerWidth - menuW - 12);
       const y = Math.min(e.clientY, window.innerHeight - menuH - 12);
       setColContextMenu({ colId, x, y });
@@ -1872,13 +2644,15 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
     setEditingColId(null);
   }, []);
 
-  const startAddTask = useCallback((colId: string) => {
+  const startAddTask = useCallback((colId: string, groupId?: string) => {
     setAddingTaskColId(colId);
+    setAddingTaskGroupId(groupId ?? null);
     setDraftTaskTitle("");
   }, []);
 
   const cancelAddTask = useCallback(() => {
     setAddingTaskColId(null);
+    setAddingTaskGroupId(null);
     setDraftTaskTitle("");
   }, []);
 
@@ -1893,11 +2667,14 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
       endColumnDrag,
       startMoveColumnOnCanvas,
       toggleColumnCollapse,
+      toggleColumnPin,
       hoverEnter,
       hoverLeave,
       columnDragOver,
       columnDragLeave,
       columnDrop,
+      gapDragOver,
+      gapDrop,
       startResizeFolderHeight,
       resetFolderHeight,
       startResizeColumn,
@@ -1914,6 +2691,10 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
       commitAddTask: handleAddTask,
       cancelAddTask,
       requestDeleteColumn,
+      renameGroup,
+      toggleGroupCollapse,
+      deleteGroup,
+      dropOnGroup,
     }),
     [
       registerColumnRef,
@@ -1921,11 +2702,14 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
       endColumnDrag,
       startMoveColumnOnCanvas,
       toggleColumnCollapse,
+      toggleColumnPin,
       hoverEnter,
       hoverLeave,
       columnDragOver,
       columnDragLeave,
       columnDrop,
+      gapDragOver,
+      gapDrop,
       startResizeFolderHeight,
       resetFolderHeight,
       startResizeColumn,
@@ -1940,6 +2724,10 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
       handleAddTask,
       cancelAddTask,
       requestDeleteColumn,
+      renameGroup,
+      toggleGroupCollapse,
+      deleteGroup,
+      dropOnGroup,
     ]
   );
 
@@ -1950,6 +2738,13 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
     );
   }, [areaContextMenu, workspace.tasks]);
 
+  const ctxMenuAreaColumn = useMemo(() => {
+    if (!areaContextMenu || areaContextMenu.kind === "board") return null;
+    return (
+      workspace.columns.find((c) => c.id === areaContextMenu.colId) ?? null
+    );
+  }, [areaContextMenu, workspace.columns]);
+
   const ctxMenuColumn = useMemo(() => {
     if (!colContextMenu) return null;
     return (
@@ -1957,16 +2752,39 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
     );
   }, [colContextMenu, workspace.columns]);
 
-  const renamingColId = useMemo(() => {
-    if (!renamingTaskId) return null;
-    return (
-      workspace.tasks.find((item) => item.id === renamingTaskId)?.columnId ??
-      null
-    );
-  }, [renamingTaskId, workspace.tasks]);
+  const renamingColId = renamingTarget?.colId ?? null;
+
+  // Pack unpinned columns into equal-height multi-row lanes (default 2 per lane, switchable to 3)
+  const { autoStackLanes, stackedColIdSet } = useMemo(() => {
+    if (layoutMode !== "row" || !autoStackEnabled) {
+      return {
+        autoStackLanes: null as { col: BoardColumn; colIndex: number }[][] | null,
+        stackedColIdSet: new Set<string>(),
+      };
+    }
+
+    const unpinned = workspace.columns
+      .map((col, colIndex) => ({ col, colIndex }))
+      .filter(({ col }) => !col.pinned);
+
+    const lanes: { col: BoardColumn; colIndex: number }[][] = [];
+    for (let i = 0; i < unpinned.length; i += autoStackMaxRows) {
+      lanes.push(unpinned.slice(i, i + autoStackMaxRows));
+    }
+
+    const stackedIds = new Set<string>();
+    for (const lane of lanes) {
+      if (lane.length >= 2) {
+        for (const item of lane) stackedIds.add(item.col.id);
+      }
+    }
+
+    return { autoStackLanes: lanes, stackedColIdSet: stackedIds };
+  }, [layoutMode, autoStackEnabled, autoStackMaxRows, workspace.columns]);
 
   const confirmDeleteColTaskCount = useMemo(() => {
     if (!confirmDeleteCol) return 0;
+    if (confirmDeleteCol.kind === "schedule") return 0;
     return (tasksByColumn.get(confirmDeleteCol.id) ?? EMPTY_TASKS).length;
   }, [confirmDeleteCol, tasksByColumn]);
 
@@ -2038,6 +2856,133 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
 
         {boardTab === "all" && (
           <div className="ml-auto flex items-center gap-2">
+            {/* Minimalist Card Mode Icon Toggle */}
+            <button
+              type="button"
+              onClick={toggleGlobalMinimalMode}
+              className={`flex h-7 w-7 items-center justify-center rounded-md border transition-colors ${
+                globalMinimalMode
+                  ? "border-primary/50 bg-primary/15 text-primary hover:bg-primary/20"
+                  : "border-border bg-surface text-muted-foreground hover:bg-accent hover:text-foreground"
+              }`}
+              title={`${t("kanban.minimalMode")}（${
+                globalMinimalMode ? "已开启" : "已关闭"
+              }）`}
+              aria-label={t("kanban.minimalMode")}
+            >
+              <Rows3 className="h-3.5 w-3.5" />
+            </button>
+
+            {/* Auto-Stack Multi-Row Layout Icon + Hover Dropdown (Row mode) */}
+            {layoutMode === "row" && (
+              <div
+                className="relative"
+                onMouseEnter={openAutoStackMenu}
+                onMouseLeave={closeAutoStackMenuDelayed}
+              >
+                <button
+                  type="button"
+                  onClick={toggleAutoStack}
+                  className={`flex h-7 w-7 items-center justify-center rounded-md border transition-colors ${
+                    autoStackEnabled
+                      ? "border-primary/50 bg-primary/15 text-primary hover:bg-primary/20"
+                      : "border-border bg-surface text-muted-foreground hover:bg-accent hover:text-foreground"
+                  }`}
+                  aria-label={t("kanban.autoStack")}
+                >
+                  <LayoutPanelTop className="h-3.5 w-3.5" />
+                </button>
+
+                {autoStackMenuOpen && (
+                  <div
+                    onMouseEnter={openAutoStackMenu}
+                    onMouseLeave={closeAutoStackMenuDelayed}
+                    className="absolute right-0 top-full z-50 mt-1.5 w-44 rounded-lg border border-border bg-popover p-2 text-xs text-popover-foreground shadow-popover-soft"
+                  >
+                    <button
+                      type="button"
+                      onClick={toggleAutoStack}
+                      className="flex w-full items-center justify-between rounded-md px-1.5 py-1 text-left font-medium transition-colors hover:bg-accent"
+                    >
+                      <span>{t("kanban.autoStack")}</span>
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] ${
+                          autoStackEnabled
+                            ? "bg-primary/15 text-primary"
+                            : "bg-muted text-muted-foreground"
+                        }`}
+                      >
+                        {autoStackEnabled ? "已开启" : "已关闭"}
+                      </span>
+                    </button>
+
+                    <div className="my-1.5 border-t border-border/60" />
+
+                    <div className="space-y-2 px-1">
+                      <div>
+                        <div className="mb-1 text-[10.5px] text-muted-foreground">
+                          每列显示行数
+                        </div>
+                        <div className="grid grid-cols-2 gap-1">
+                          {([2, 3] as const).map((rows) => {
+                            const active =
+                              autoStackEnabled && autoStackMaxRows === rows;
+                            return (
+                              <button
+                                key={rows}
+                                type="button"
+                                onClick={() => setAutoStackMaxRows(rows)}
+                                className={`rounded border py-1 font-mono text-[11px] transition-colors ${
+                                  active
+                                    ? "border-primary/50 bg-primary/15 font-medium text-primary"
+                                    : "border-border/60 bg-secondary/50 text-muted-foreground hover:bg-accent hover:text-foreground"
+                                }`}
+                              >
+                                {rows}行
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div>
+                        <div className="mb-1 text-[10.5px] text-muted-foreground">
+                          高度模式
+                        </div>
+                        <div className="grid grid-cols-2 gap-1">
+                          {(
+                            [
+                              { id: "equal", label: "等分" },
+                              { id: "auto", label: "自适应" },
+                            ] as const
+                          ).map((opt) => {
+                            const active =
+                              autoStackEnabled && stackHeightMode === opt.id;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() => setStackHeightMode(opt.id)}
+                                className={`rounded border py-1 text-[11px] transition-colors ${
+                                  active
+                                    ? "border-primary/50 bg-primary/15 font-medium text-primary"
+                                    : "border-border/60 bg-secondary/50 text-muted-foreground hover:bg-accent hover:text-foreground"
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="h-3.5 w-px bg-border" />
+
             {/* Layout Mode Switcher: Row vs Freeform Canvas */}
             <div className="flex items-center rounded-md border border-border bg-surface p-0.5">
               <button
@@ -2065,6 +3010,20 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
             </div>
 
             <div className="h-3.5 w-px bg-border" />
+
+            {!hasScheduleColumn && (
+              <button
+                type="button"
+                onClick={handleAddScheduleColumn}
+                className="flex h-7 items-center gap-1 rounded-md border border-border bg-surface px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                title={t("kanban.addScheduleColumn")}
+              >
+                <CalendarClock className="h-3.5 w-3.5 text-primary" />
+                <span className="hidden lg:inline">
+                  {t("kanban.addScheduleColumn")}
+                </span>
+              </button>
+            )}
 
             <button
               onClick={() => setCreatingCol(true)}
@@ -2176,78 +3135,184 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
                   className="pointer-events-none absolute z-40 h-px bg-shiba-400/70"
                 />
               ))}
-            {workspace.columns.map((col, colIndex) => {
-              const colTasks = tasksByColumn.get(col.id) ?? EMPTY_TASKS;
-              const colWidth =
-                resizingCol?.colId === col.id
-                  ? resizingCol.width
-                  : col.width ?? 288;
-              const folderHeight =
-                resizingFolderH?.colId === col.id
-                  ? resizingFolderH.height
-                  : col.collapsedHeight;
-              const canvasX =
-                layoutMode === "canvas"
-                  ? movingCol?.colId === col.id
-                    ? movingCol.x
-                    : col.x ?? colIndex * 316
-                  : null;
-              const canvasY =
-                layoutMode === "canvas"
-                  ? movingCol?.colId === col.id
-                    ? movingCol.y
-                    : col.y ?? 0
-                  : null;
-              const insertSide =
-                layoutMode === "row" &&
-                dragOverColSlot?.colId === col.id &&
-                dragColId !== col.id
-                  ? dragOverColSlot.side
-                  : null;
-              const isEditingThisTitle = editingColId === col.id;
-              const isAddingToThis = addingTaskColId === col.id;
+            {(() => {
+              let pinnedOffset = 0;
 
-              return (
-                <KanbanColumn
-                  key={col.id}
-                  col={col}
-                  colIndex={colIndex}
-                  colTasks={colTasks}
-                  layoutMode={layoutMode}
-                  canvasX={canvasX}
-                  canvasY={canvasY}
-                  colWidth={colWidth}
-                  folderHeight={folderHeight}
-                  isDropTarget={dragOverColId === col.id}
-                  isDraggingColumn={dragColId === col.id}
-                  insertSide={insertSide}
-                  isResizingWidth={resizingCol?.colId === col.id}
-                  isResizingFolder={resizingFolderH?.colId === col.id}
-                  isEditingTitle={isEditingThisTitle}
-                  editingTitle={isEditingThisTitle ? editingColTitle : ""}
-                  isAddingTask={isAddingToThis}
-                  draftTaskTitle={isAddingToThis ? draftTaskTitle : ""}
-                  activeColumnGap={
-                    resizingGap?.colId === col.id
-                      ? resizingGap.gap
-                      : col.gapAfter ?? defaultColumnGap
+              const renderColumnNode = (
+                col: BoardColumn,
+                colIndex: number,
+                opts?: { isStacked?: boolean; hideGapHandle?: boolean }
+              ) => {
+                const isStacked = opts?.isStacked ?? false;
+                const hideGapHandle = opts?.hideGapHandle ?? false;
+                const colTasks = tasksByColumn.get(col.id) ?? EMPTY_TASKS;
+                const colWidth =
+                  resizingCol?.colId === col.id
+                    ? resizingCol.width
+                    : col.width ?? 288;
+                const activeColumnGap =
+                  resizingGap?.colId === col.id
+                    ? resizingGap.gap
+                    : col.gapAfter ?? defaultColumnGap;
+                const stickyLeft =
+                  layoutMode === "row" && col.pinned ? pinnedOffset : null;
+                if (stickyLeft !== null) {
+                  pinnedOffset +=
+                    (col.collapsed ? 224 : colWidth) + activeColumnGap;
+                }
+                const folderHeight =
+                  resizingFolderH?.colId === col.id
+                    ? resizingFolderH.height
+                    : col.collapsedHeight;
+                const canvasX =
+                  layoutMode === "canvas"
+                    ? movingCol?.colId === col.id
+                      ? movingCol.x
+                      : col.x ?? colIndex * 316
+                    : null;
+                const canvasY =
+                  layoutMode === "canvas"
+                    ? movingCol?.colId === col.id
+                      ? movingCol.y
+                      : col.y ?? 0
+                    : null;
+                const insertSide =
+                  layoutMode === "row" &&
+                  dragOverColSlot?.colId === col.id &&
+                  dragColId !== col.id
+                    ? dragOverColSlot.side
+                    : null;
+                const nextCol = workspace.columns[colIndex + 1];
+                const isNextColInsertLeft = Boolean(
+                  !isStacked &&
+                    layoutMode === "row" &&
+                    nextCol &&
+                    !stackedColIdSet.has(nextCol.id) &&
+                    dragOverColSlot?.colId === nextCol.id &&
+                    dragOverColSlot.side === "left" &&
+                    dragColId !== nextCol.id
+                );
+                const isEditingThisTitle = editingColId === col.id;
+                const isAddingToThis = addingTaskColId === col.id;
+
+                return (
+                  <KanbanColumn
+                    key={col.id}
+                    col={col}
+                    colIndex={colIndex}
+                    colTasks={colTasks}
+                    scheduleTodayTasks={
+                      col.kind === "schedule" ? scheduleTodayTasks : undefined
+                    }
+                    scheduleWeekTasks={
+                      col.kind === "schedule" ? scheduleWeekTasks : undefined
+                    }
+                    scheduleTab={
+                      col.kind === "schedule" ? scheduleTab : undefined
+                    }
+                    onChangeScheduleTab={
+                      col.kind === "schedule" ? setScheduleTab : undefined
+                    }
+                    layoutMode={layoutMode}
+                    isStacked={isStacked}
+                    stackHeightMode={stackHeightMode}
+                    hideGapHandle={hideGapHandle}
+                    stickyLeft={stickyLeft}
+                    canvasX={canvasX}
+                    canvasY={canvasY}
+                    colWidth={colWidth}
+                    folderHeight={folderHeight}
+                    isDropTarget={dragOverColId === col.id}
+                    isDraggingColumn={dragColId === col.id}
+                    insertSide={insertSide}
+                    isNextColInsertLeft={isNextColInsertLeft}
+                    isResizingWidth={resizingCol?.colId === col.id}
+                    isResizingFolder={resizingFolderH?.colId === col.id}
+                    isEditingTitle={isEditingThisTitle}
+                    editingTitle={isEditingThisTitle ? editingColTitle : ""}
+                    isAddingTask={isAddingToThis}
+                    addingTaskGroupId={
+                      isAddingToThis ? addingTaskGroupId : null
+                    }
+                    draftTaskTitle={isAddingToThis ? draftTaskTitle : ""}
+                    globalMinimalMode={globalMinimalMode}
+                    selectedTaskOrder={selectedTaskOrder}
+                    multiSelectActive={multiSelectMode}
+                    editingGroupId={editingGroupId}
+                    onFinishEditingGroup={finishEditingGroup}
+                    activeColumnGap={activeColumnGap}
+                    isResizingGap={resizingGap?.colId === col.id}
+                    activeTaskId={activeTaskId}
+                    renamingTaskId={
+                      col.id === renamingColId ? renamingTaskId : null
+                    }
+                    dragTaskId={dragTaskId}
+                    dragOverSlot={dragOverSlot}
+                    collapsedCards={collapsedCards}
+                    expandedFolders={expandedFolders}
+                    folderFiles={folderFiles}
+                    loadingFolders={loadingFolders}
+                    locale={locale}
+                    t={stableT}
+                    cardActions={cardActions}
+                    actions={columnActions}
+                  />
+                );
+              };
+
+              if (layoutMode === "row" && autoStackEnabled && autoStackLanes) {
+                const pinnedNodes = workspace.columns
+                  .map((col, colIndex) => ({ col, colIndex }))
+                  .filter(({ col }) => col.pinned)
+                  .map(({ col, colIndex }) => renderColumnNode(col, colIndex));
+
+                const laneNodes = autoStackLanes.map((lane) => {
+                  if (lane.length === 1) {
+                    return renderColumnNode(lane[0].col, lane[0].colIndex);
                   }
-                  isResizingGap={resizingGap?.colId === col.id}
-                  activeTaskId={activeTaskId}
-                  renamingTaskId={col.id === renamingColId ? renamingTaskId : null}
-                  dragTaskId={dragTaskId}
-                  dragOverSlot={dragOverSlot}
-                  collapsedCards={collapsedCards}
-                  expandedFolders={expandedFolders}
-                  folderFiles={folderFiles}
-                  loadingFolders={loadingFolders}
-                  locale={locale}
-                  t={stableT}
-                  cardActions={cardActions}
-                  actions={columnActions}
-                />
+                  const lastItem = lane[lane.length - 1];
+                  const isLaneGapActive =
+                    dragOverColSlot?.colId === lastItem.col.id &&
+                    dragOverColSlot.side === "right" &&
+                    dragColId !== lastItem.col.id;
+                  return (
+                    <React.Fragment
+                      key={`lane-${lane.map((x) => x.col.id).join("-")}`}
+                    >
+                      <div className="flex h-full shrink-0 flex-col gap-3">
+                        {lane.map(({ col, colIndex }) =>
+                          renderColumnNode(col, colIndex, {
+                            isStacked: true,
+                            hideGapHandle: true,
+                          })
+                        )}
+                      </div>
+                      <div
+                        onDragOver={(e) => gapDragOver(e, lastItem.col.id)}
+                        onDrop={(e) => gapDrop(e, lastItem.col.id)}
+                        style={{
+                          width: Math.max(
+                            defaultColumnGap,
+                            isLaneGapActive ? 14 : 0
+                          ),
+                        }}
+                        className="relative flex shrink-0 items-center justify-center"
+                      >
+                        {isLaneGapActive && (
+                          <div className="pointer-events-none my-2 h-[calc(100%-16px)] w-0.5 rounded-full bg-primary/90" />
+                        )}
+                      </div>
+                    </React.Fragment>
+                  );
+                });
+
+                return [...pinnedNodes, ...laneNodes];
+              }
+
+              return workspace.columns.map((col, colIndex) =>
+                renderColumnNode(col, colIndex)
               );
-            })}
+            })()}
 
             {/* Create New Column Card */}
             {creatingCol ? (
@@ -2257,7 +3322,7 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
               >
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-medium text-foreground">
-                    新建看板列
+                    新建看板
                   </span>
                   <button
                     type="button"
@@ -2378,12 +3443,53 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
         </div>
       )}
 
+      {/* Floating Multi-Select Batch Action Bar */}
+      {selectedTaskIds.length > 0 && (
+        <div className="pointer-events-auto fixed bottom-5 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2 rounded-xl border border-border bg-popover/95 px-3 py-2 text-xs text-popover-foreground shadow-popover-soft backdrop-blur-md">
+          <span className="font-medium text-foreground">
+            已选 <span className="font-mono text-primary">{selectedTaskIds.length}</span> 张卡片
+          </span>
+          <div className="h-3.5 w-px bg-border" />
+          <button
+            type="button"
+            disabled={selectedTaskIds.length < 2}
+            onClick={mergeSelectedTasksIntoOne}
+            className="flex items-center gap-1.5 rounded-md bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            <Merge className="h-3.5 w-3.5" />
+            <span>{t("kanban.mergeToCard")}</span>
+          </button>
+          <button
+            type="button"
+            onClick={groupSelectedTasks}
+            className="flex items-center gap-1.5 rounded-md border border-border bg-secondary/80 px-2.5 py-1 text-xs font-medium text-secondary-foreground transition hover:bg-accent hover:text-foreground"
+          >
+            <SeparatorHorizontal className="h-3.5 w-3.5" />
+            <span>{t("kanban.groupSelected")}</span>
+          </button>
+          <button
+            type="button"
+            onClick={clearSelection}
+            className="rounded-md p-1 text-muted-foreground transition hover:bg-accent hover:text-foreground"
+            title="取消选择 (Esc)"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Content Area Right-Click Context Menu (Card / Column Body / Board Background) */}
       {areaContextMenu && (
         <AreaContextMenu
           menu={areaContextMenu}
           ctxTask={ctxMenuTask}
+          ctxColumn={ctxMenuAreaColumn}
           layoutMode={layoutMode}
+          globalMinimalMode={globalMinimalMode}
+          selectedCount={selectedTaskIds.length}
+          isCtxTaskSelected={Boolean(
+            ctxMenuTask && selectedTaskOrder.has(ctxMenuTask.id)
+          )}
           close={() => setAreaContextMenu(null)}
           startRenameTask={startRenameTask}
           openTaskEditor={openTaskEditor}
@@ -2394,12 +3500,24 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
           duplicateTask={duplicateTask}
           moveTaskToRiver={moveTaskToRiver}
           requestDeleteTask={requestDeleteTask}
+          toggleSelectTask={toggleSelectTask}
+          mergeSelectedTasksIntoOne={mergeSelectedTasksIntoOne}
+          groupSelectedTasks={groupSelectedTasks}
+          clearSelection={clearSelection}
+          insertDividerAboveTask={insertDividerAboveTask}
+          moveTaskToGroup={moveTaskToGroup}
           startAddTask={startAddTask}
+          addColumnGroup={addColumnGroup}
+          toggleColumnMinimal={toggleColumnMinimal}
+          toggleColumnWeekTab={toggleColumnWeekTab}
+          toggleColumnPin={toggleColumnPin}
           toggleColumnCollapse={toggleColumnCollapse}
           openColumnDisplayMenu={(colId, x, y) =>
             setColContextMenu({ colId, x, y })
           }
+          hasScheduleColumn={hasScheduleColumn}
           startCreateColumn={() => setCreatingCol(true)}
+          addScheduleColumn={handleAddScheduleColumn}
           toggleLayoutMode={() =>
             setLayoutMode((m) => (m === "row" ? "canvas" : "row"))
           }
@@ -2419,12 +3537,17 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
           column={ctxMenuColumn}
           x={colContextMenu.x}
           y={colContextMenu.y}
+          globalMinimalMode={globalMinimalMode}
           toggleColumnDisplay={toggleColumnDisplay}
+          toggleColumnPin={toggleColumnPin}
+          toggleColumnCollapse={toggleColumnCollapse}
+          addColumnGroup={addColumnGroup}
           startRename={(col) => {
             setEditingColId(col.id);
             setEditingColTitle(col.title);
           }}
           resetColumnWidth={resetColumnWidth}
+          requestDeleteColumn={requestDeleteColumn}
           close={() => setColContextMenu(null)}
         />
       )}
