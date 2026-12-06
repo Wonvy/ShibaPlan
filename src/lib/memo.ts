@@ -1,6 +1,19 @@
 import type { MemoItem } from "../types";
 
-export const PRESET_MEMO_TAGS = ["笔记", "软件", "证书", "会员", "服务器"] as const;
+export const PRESET_MEMO_TAGS = ["笔记", "思维导图", "软件", "证书", "会员", "服务器"] as const;
+
+export const MINDMAP_STARTER_TEMPLATE = `- 核心目标
+  - 梳理思路与结构
+  - 插入图片辅助说明
+- 关键拆解
+  - 方案调研
+  - 执行步骤
+    - [ ] 第一阶段
+    - [ ] 第二阶段
+- 待办与结论
+  - 按 Tab 添加子节点，Enter 添加同级
+  - 支持直接 Ctrl+V 粘贴图片到选中节点
+`;
 
 export const DAILY_NOTE_TEMPLATE = `## 今日重点
 - [ ] 

@@ -33,8 +33,12 @@ import {
   ListCollapse,
   ListOrdered,
   ListTodo,
+  ListTree,
   Minus,
   MoreHorizontal,
+  Network,
+  PanelLeftClose,
+  PanelLeftOpen,
   Pencil,
   Pin,
   Plus,
@@ -53,8 +57,15 @@ import {
   X,
 } from "lucide-react";
 import {
+  MemoEditorMode,
   MemoFolder,
   MemoItem,
+  MindMapCanvasImage,
+  MindMapConnection,
+  MindMapGroup,
+  MindMapImageSource,
+  MindMapLayout,
+  MindMapStyle,
   TrashedMemoItem,
   WorkspaceData,
 } from "../types";
@@ -69,12 +80,21 @@ import {
   getExpiryBadgeClass,
   getExpiryUrgency,
   getTodayDateKey,
+  MINDMAP_STARTER_TEMPLATE,
   PRESET_MEMO_TAGS,
   RENEW_DAY_PRESETS,
   sortMemos,
   stripMarkdownPreview,
   toggleMarkdownCheckbox,
 } from "../lib/memo";
+import {
+  appendImagesToNode,
+  countTreeStats,
+  MindMapNode,
+  parseMarkdownToTree,
+  reconcileTreeIds,
+  serializeTreeToMarkdown,
+} from "../lib/mindmap";
 import {
   computeLineRangeFromOffsets,
   lineRangeToCharOffsets,
@@ -84,6 +104,15 @@ import {
   MarkdownPreview,
   MarkdownPreviewHandle,
 } from "./MarkdownPreview";
+import {
+  DEFAULT_CANVAS_IMG_WIDTH,
+} from "./memos/MindMapCanvasImagesLayer";
+import {
+  readFileAsDataUrl as readMemoImageFileAsDataUrl,
+  saveFilesAsMindMapImages,
+} from "./memos/MindMapImage";
+import { OutlineEditor } from "./memos/OutlineEditor";
+import { MindMapView } from "./memos/MindMapView";
 import { Button } from "./ui/button";
 import { CustomSelect } from "./ui/custom-select";
 import { DatePicker } from "./ui/date-time-picker";
@@ -104,7 +133,7 @@ interface MemosViewProps {
 }
 
 type FilterMode = "all" | "expiring" | string;
-type EditorMode = "edit" | "split" | "preview";
+type EditorMode = MemoEditorMode;
 type SidebarViewMode = "folder" | "timeline";
 type SidebarContextMenu =
   | {
@@ -119,6 +148,7 @@ type SidebarContextMenu =
 const EDITOR_MODE_KEY = "shibaplan_memo_editor_mode";
 const SIDEBAR_MODE_KEY = "shibaplan_memo_sidebar_mode";
 const SIDEBAR_WIDTH_KEY = "shibaplan_memo_sidebar_width";
+const SIDEBAR_COLLAPSED_KEY = "shibaplan_memo_sidebar_collapsed";
 const SPLIT_RATIO_KEY = "shibaplan_memo_split_ratio";
 const DEFAULT_SIDEBAR_WIDTH = 300;
 const MIN_SIDEBAR_WIDTH = 200;
@@ -178,7 +208,13 @@ function formatTimelineDateLabel(dateKey: string): string {
 function getInitialEditorMode(): EditorMode {
   if (typeof window !== "undefined") {
     const saved = window.localStorage.getItem(EDITOR_MODE_KEY);
-    if (saved === "edit" || saved === "split" || saved === "preview") {
+    if (
+      saved === "edit" ||
+      saved === "split" ||
+      saved === "preview" ||
+      saved === "outline" ||
+      saved === "mindmap"
+    ) {
       return saved;
     }
     return window.innerWidth >= 1100 ? "split" : "edit";
@@ -290,6 +326,25 @@ interface MemoHistoryEntry {
   content: string;
   selStart: number;
   selEnd: number;
+  canvasImages?: MindMapCanvasImage[];
+  connections?: MindMapConnection[];
+  nodeOffsets?: Record<string, { dx: number; dy: number }>;
+  groups?: MindMapGroup[];
+}
+
+function probeDataUrlAspectRatio(dataUrl: string): Promise<number | undefined> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+        resolve(Number((img.naturalWidth / img.naturalHeight).toFixed(4)));
+      } else {
+        resolve(undefined);
+      }
+    };
+    img.onerror = () => resolve(undefined);
+    img.src = dataUrl;
+  });
 }
 
 interface MemoHistoryState {
@@ -387,6 +442,19 @@ export const MemosView: React.FC<MemosViewProps> = ({
     typeof window === "undefined" ? true : window.innerWidth >= 768
   );
   const [sidebarWidth, setSidebarWidth] = useState<number>(getInitialSidebarWidth);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    return window.localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === "true";
+  });
+  const toggleSidebarCollapsed = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(next));
+      }
+      return next;
+    });
+  }, []);
   const [resizingSidebar, setResizingSidebar] = useState(false);
   const [splitRatio, setSplitRatio] = useState<number>(getInitialSplitRatio);
   const [resizingSplit, setResizingSplit] = useState(false);
@@ -543,15 +611,6 @@ export const MemosView: React.FC<MemosViewProps> = ({
       window.removeEventListener("blur", stopResize);
     };
   }, [resizingSidebar, resizingSplit, updateSidebarWidth, updateSplitRatio]);
-
-  const changeEditorMode = (next: EditorMode) => {
-    setEditorMode(next);
-    if (next === "preview") setActivePane("preview");
-    else if (next === "edit") setActivePane("editor");
-    if (typeof window !== "undefined") {
-      window.localStorage.setItem(EDITOR_MODE_KEY, next);
-    }
-  };
 
   const changeSidebarMode = (next: SidebarViewMode) => {
     setSidebarMode(next);
@@ -723,11 +782,67 @@ export const MemosView: React.FC<MemosViewProps> = ({
     return filteredMemos[0] ?? null;
   }, [memos, selectedMemoId, filteredMemos]);
 
+  const effectiveEditorMode: EditorMode = activeMemo?.editorMode ?? editorMode;
+  const isMarkdownEditorMode =
+    effectiveEditorMode === "edit" ||
+    effectiveEditorMode === "split" ||
+    effectiveEditorMode === "preview";
+
+  // Standalone Outline transient state (reset when switching memo)
+  const [outlineSelectedId, setOutlineSelectedId] = useState<string | null>(null);
+  const [outlineFocusedRootId, setOutlineFocusedRootId] = useState<string | null>(
+    null
+  );
+  const [outlineCollapsedIds, setOutlineCollapsedIds] = useState<Set<string>>(
+    () => new Set()
+  );
+
+  // Stable tree cache preserving node IDs across MindMap/Outline edits
+  const treeCacheRef = useRef<{
+    memoId: string;
+    title: string;
+    content: string;
+    tree: MindMapNode;
+  } | null>(null);
+
+  const activeTree = useMemo<MindMapNode | null>(() => {
+    if (!activeMemo || isMarkdownEditorMode) return null;
+    const cached = treeCacheRef.current;
+    if (
+      cached &&
+      cached.memoId === activeMemo.id &&
+      cached.title === activeMemo.title &&
+      cached.content === activeMemo.content
+    ) {
+      return cached.tree;
+    }
+    const parsed = parseMarkdownToTree(activeMemo.title, activeMemo.content);
+    const reconciled =
+      cached && cached.memoId === activeMemo.id
+        ? reconcileTreeIds(cached.tree, parsed)
+        : parsed;
+    treeCacheRef.current = {
+      memoId: activeMemo.id,
+      title: activeMemo.title,
+      content: activeMemo.content,
+      tree: reconciled,
+    };
+    return reconciled;
+  }, [activeMemo?.id, activeMemo?.title, activeMemo?.content, isMarkdownEditorMode]);
+
+  const activeTreeStats = useMemo(
+    () => (activeTree ? countTreeStats(activeTree) : null),
+    [activeTree]
+  );
+
   useEffect(() => {
     setActiveLineRange(null);
     setHoveredLineRange(null);
     setEditingExpiry(false);
     setOpenMenu(null);
+    setOutlineSelectedId(null);
+    setOutlineFocusedRootId(null);
+    setOutlineCollapsedIds(new Set());
   }, [activeMemo?.id]);
 
   // Keep textarea mirror backdrop width & scroll synced for pixel-accurate line highlight
@@ -743,11 +858,15 @@ export const MemosView: React.FC<MemosViewProps> = ({
     const ro = new ResizeObserver(syncLayout);
     ro.observe(ta);
     return () => ro.disconnect();
-  }, [editorMode, activeMemo?.id, splitRatio, sidebarWidth]);
+  }, [effectiveEditorMode, activeMemo?.id, splitRatio, sidebarWidth]);
 
   // Scroll left textarea to reveal line highlighted from Preview without stealing focus
   useEffect(() => {
-    if (editorMode !== "split" || activePane !== "preview" || !activeLineRange) {
+    if (
+      effectiveEditorMode !== "split" ||
+      activePane !== "preview" ||
+      !activeLineRange
+    ) {
       return;
     }
     const ta = textareaRef.current;
@@ -769,7 +888,12 @@ export const MemosView: React.FC<MemosViewProps> = ({
         behavior: "smooth",
       });
     }
-  }, [editorMode, activePane, activeLineRange?.startLine, activeLineRange?.endLine]);
+  }, [
+    effectiveEditorMode,
+    activePane,
+    activeLineRange?.startLine,
+    activeLineRange?.endLine,
+  ]);
 
   const syncEditorSelectionRange = useCallback(
     (ta: HTMLTextAreaElement, textOverride?: string) => {
@@ -929,8 +1053,9 @@ export const MemosView: React.FC<MemosViewProps> = ({
         : folders,
     });
     onSelectMemo(newMemo.id);
-    if (editorMode === "preview") {
-      changeEditorMode("edit");
+    if (editorMode === "preview" || editorMode === "mindmap" || editorMode === "outline") {
+      setEditorMode("edit");
+      setActivePane("editor");
     }
     if (
       filter === "expiring" ||
@@ -983,12 +1108,13 @@ export const MemosView: React.FC<MemosViewProps> = ({
       setFilter("all");
     }
     if (query) setQuery("");
-    if (editorMode === "preview") {
-      changeEditorMode(
+    if (editorMode === "preview" || editorMode === "mindmap" || editorMode === "outline") {
+      const targetMdMode: EditorMode =
         typeof window !== "undefined" && window.innerWidth >= 1100
           ? "split"
-          : "edit"
-      );
+          : "edit";
+      setEditorMode(targetMdMode);
+      setActivePane("editor");
     }
     setTimeout(() => {
       const ta = textareaRef.current;
@@ -1005,14 +1131,86 @@ export const MemosView: React.FC<MemosViewProps> = ({
     onNotify("已创建今日笔记");
   };
 
-  const patchMemo = (id: string, patch: Partial<MemoItem>) => {
+  const patchMemo = useCallback(
+    (id: string, patch: Partial<MemoItem>, opts?: { silent?: boolean }) => {
+      const now = new Date().toISOString();
+      const latestWs = workspaceRef.current;
+      const nextWs: WorkspaceData = {
+        ...latestWs,
+        memos: (latestWs.memos ?? []).map((m) =>
+          m.id === id
+            ? { ...m, ...patch, ...(opts?.silent ? {} : { updatedAt: now }) }
+            : m
+        ),
+      };
+      workspaceRef.current = nextWs;
+      onUpdateRef.current(nextWs);
+    },
+    []
+  );
+
+  const changeEditorMode = useCallback(
+    (next: EditorMode) => {
+      if (next === "edit" || next === "split" || next === "preview") {
+        setEditorMode(next);
+        if (next === "preview") setActivePane("preview");
+        else if (next === "edit") setActivePane("editor");
+        if (typeof window !== "undefined") {
+          window.localStorage.setItem(EDITOR_MODE_KEY, next);
+        }
+        if (activeMemo && activeMemo.editorMode !== undefined) {
+          patchMemo(activeMemo.id, { editorMode: undefined }, { silent: true });
+        }
+      } else {
+        if (activeMemo) {
+          patchMemo(activeMemo.id, { editorMode: next }, { silent: true });
+        } else {
+          setEditorMode(next);
+        }
+      }
+    },
+    [activeMemo, patchMemo]
+  );
+
+  const createMindMapMemo = (folderId?: string) => {
     const now = new Date().toISOString();
-    onUpdate({
-      ...workspace,
-      memos: memos.map((m) =>
-        m.id === id ? { ...m, ...patch, updatedAt: now } : m
-      ),
-    });
+    const resolvedFolderId =
+      folderId && folderIdSet.has(folderId) ? folderId : undefined;
+    const newMemo: MemoItem = {
+      id: uid("memo"),
+      title: "新思维导图",
+      tag: "思维导图",
+      folderId: resolvedFolderId,
+      editorMode: "mindmap",
+      mindmapLayout: "right",
+      mindmapStyle: "mubu",
+      content: MINDMAP_STARTER_TEMPLATE,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const latestWs = workspaceRef.current;
+    const nextWs: WorkspaceData = {
+      ...latestWs,
+      memos: [newMemo, ...(latestWs.memos ?? [])],
+      memoFolders: resolvedFolderId
+        ? (latestWs.memoFolders ?? []).map((f) =>
+            f.id === resolvedFolderId && f.collapsed
+              ? { ...f, collapsed: false }
+              : f
+          )
+        : latestWs.memoFolders ?? [],
+    };
+    workspaceRef.current = nextWs;
+    onUpdateRef.current(nextWs);
+    onSelectMemo(newMemo.id);
+    if (
+      filter === "expiring" ||
+      (filter !== "all" && filter !== newMemo.tag)
+    ) {
+      setFilter("all");
+    }
+    if (query) setQuery("");
+    onNotify("已新建思维导图笔记");
   };
 
   const handleRenewMemo = (memo: MemoItem) => {
@@ -1129,7 +1327,7 @@ export const MemosView: React.FC<MemosViewProps> = ({
     onNotify("已清空笔记回收站");
   };
 
-  // Per-memo undo/redo content helper
+  // Per-memo undo/redo content & canvas-images helper
   const ensureMemoHistory = useCallback(
     (memo: MemoItem): MemoHistoryState => {
       let st = historyMapRef.current.get(memo.id);
@@ -1140,6 +1338,18 @@ export const MemosView: React.FC<MemosViewProps> = ({
               content: memo.content,
               selStart: memo.content.length,
               selEnd: memo.content.length,
+              canvasImages: memo.mindmapCanvasImages
+                ? [...memo.mindmapCanvasImages]
+                : [],
+              connections: memo.mindmapConnections
+                ? [...memo.mindmapConnections]
+                : [],
+              nodeOffsets: memo.mindmapNodeOffsets
+                ? { ...memo.mindmapNodeOffsets }
+                : {},
+              groups: memo.mindmapGroups
+                ? memo.mindmapGroups.map((g) => ({ ...g }))
+                : [],
             },
           ],
           index: 0,
@@ -1165,6 +1375,20 @@ export const MemosView: React.FC<MemosViewProps> = ({
     ) => {
       const st = ensureMemoHistory(memo);
       const curEntry = st.stack[st.index];
+      const latestMemoInWs =
+        (workspaceRef.current.memos ?? []).find((m) => m.id === memo.id) ?? memo;
+      const curCanvasImages = latestMemoInWs.mindmapCanvasImages
+        ? [...latestMemoInWs.mindmapCanvasImages]
+        : [];
+      const curConnections = latestMemoInWs.mindmapConnections
+        ? [...latestMemoInWs.mindmapConnections]
+        : [];
+      const curNodeOffsets = latestMemoInWs.mindmapNodeOffsets
+        ? { ...latestMemoInWs.mindmapNodeOffsets }
+        : {};
+      const curGroups = latestMemoInWs.mindmapGroups
+        ? latestMemoInWs.mindmapGroups.map((g) => ({ ...g }))
+        : [];
       // Sync baseline if external change modified memo.content outside editor
       if (curEntry && curEntry.content !== memo.content) {
         st.stack = st.stack.slice(0, st.index + 1);
@@ -1172,6 +1396,10 @@ export const MemosView: React.FC<MemosViewProps> = ({
           content: memo.content,
           selStart: memo.content.length,
           selEnd: memo.content.length,
+          canvasImages: curCanvasImages,
+          connections: curConnections,
+          nodeOffsets: curNodeOffsets,
+          groups: curGroups,
         });
         st.index = st.stack.length - 1;
       }
@@ -1187,10 +1415,26 @@ export const MemosView: React.FC<MemosViewProps> = ({
         Math.abs(nextContent.length - st.stack[st.index].content.length) <= 4 &&
         !nextContent.slice(Math.max(0, selStart - 1), selStart).includes("\n")
       ) {
-        st.stack[st.index] = { content: nextContent, selStart, selEnd };
+        st.stack[st.index] = {
+          content: nextContent,
+          selStart,
+          selEnd,
+          canvasImages: curCanvasImages,
+          connections: curConnections,
+          nodeOffsets: curNodeOffsets,
+          groups: curGroups,
+        };
       } else {
         st.stack = st.stack.slice(0, st.index + 1);
-        st.stack.push({ content: nextContent, selStart, selEnd });
+        st.stack.push({
+          content: nextContent,
+          selStart,
+          selEnd,
+          canvasImages: curCanvasImages,
+          connections: curConnections,
+          nodeOffsets: curNodeOffsets,
+          groups: curGroups,
+        });
         if (st.stack.length > MAX_HISTORY_ENTRIES) {
           st.stack.shift();
         }
@@ -1201,14 +1445,16 @@ export const MemosView: React.FC<MemosViewProps> = ({
 
       const nowIso = new Date().toISOString();
       const latestWs = workspaceRef.current;
-      onUpdateRef.current({
+      const nextWs: WorkspaceData = {
         ...latestWs,
         memos: (latestWs.memos ?? []).map((m) =>
           m.id === memo.id
             ? { ...m, content: nextContent, updatedAt: nowIso }
             : m
         ),
-      });
+      };
+      workspaceRef.current = nextWs;
+      onUpdateRef.current(nextWs);
 
       if (opts?.focusEditor) {
         window.requestAnimationFrame(() => {
@@ -1221,6 +1467,422 @@ export const MemosView: React.FC<MemosViewProps> = ({
       }
     },
     [ensureMemoHistory]
+  );
+
+  const handleCommitCanvasImages = useCallback(
+    (
+      nextImages: MindMapCanvasImage[],
+      opts?: { pushHistory?: boolean; coalesce?: boolean }
+    ) => {
+      const latestWs = workspaceRef.current;
+      const memo = (latestWs.memos ?? []).find((m) => m.id === activeMemo?.id);
+      if (!memo) return;
+
+      const pushHistory = opts?.pushHistory !== false;
+      if (pushHistory) {
+        const st = ensureMemoHistory(memo);
+        const nowMs = Date.now();
+        const entry: MemoHistoryEntry = {
+          content: memo.content,
+          selStart: memo.content.length,
+          selEnd: memo.content.length,
+          canvasImages: nextImages.map((img) => ({ ...img })),
+          connections: memo.mindmapConnections
+            ? memo.mindmapConnections.map((c) => ({ ...c }))
+            : [],
+          nodeOffsets: memo.mindmapNodeOffsets
+            ? { ...memo.mindmapNodeOffsets }
+            : {},
+          groups: memo.mindmapGroups
+            ? memo.mindmapGroups.map((g) => ({ ...g }))
+            : [],
+        };
+        if (opts?.coalesce && st.index > 0 && nowMs - st.lastPushAt < 500) {
+          st.stack[st.index] = entry;
+        } else {
+          st.stack = st.stack.slice(0, st.index + 1);
+          st.stack.push(entry);
+          if (st.stack.length > MAX_HISTORY_ENTRIES) {
+            st.stack.shift();
+          }
+          st.index = st.stack.length - 1;
+        }
+        st.lastPushAt = opts?.coalesce ? nowMs : 0;
+        setHistoryRev((r) => r + 1);
+      }
+
+      const nowIso = new Date().toISOString();
+      const nextWs: WorkspaceData = {
+        ...latestWs,
+        memos: (latestWs.memos ?? []).map((m) =>
+          m.id === memo.id
+            ? {
+                ...m,
+                mindmapCanvasImages: nextImages,
+                ...(pushHistory ? { updatedAt: nowIso } : {}),
+              }
+            : m
+        ),
+      };
+      workspaceRef.current = nextWs;
+      onUpdateRef.current(nextWs);
+    },
+    [activeMemo?.id, ensureMemoHistory]
+  );
+
+  const handleCommitConnections = useCallback(
+    (
+      nextConnections: MindMapConnection[],
+      opts?: { pushHistory?: boolean; coalesce?: boolean }
+    ) => {
+      const latestWs = workspaceRef.current;
+      const memo = (latestWs.memos ?? []).find((m) => m.id === activeMemo?.id);
+      if (!memo) return;
+
+      const pushHistory = opts?.pushHistory !== false;
+      if (pushHistory) {
+        const st = ensureMemoHistory(memo);
+        const nowMs = Date.now();
+        const entry: MemoHistoryEntry = {
+          content: memo.content,
+          selStart: memo.content.length,
+          selEnd: memo.content.length,
+          canvasImages: memo.mindmapCanvasImages
+            ? memo.mindmapCanvasImages.map((img) => ({ ...img }))
+            : [],
+          connections: nextConnections.map((c) => ({ ...c })),
+          nodeOffsets: memo.mindmapNodeOffsets
+            ? { ...memo.mindmapNodeOffsets }
+            : {},
+          groups: memo.mindmapGroups
+            ? memo.mindmapGroups.map((g) => ({ ...g }))
+            : [],
+        };
+        if (opts?.coalesce && st.index > 0 && nowMs - st.lastPushAt < 500) {
+          st.stack[st.index] = entry;
+        } else {
+          st.stack = st.stack.slice(0, st.index + 1);
+          st.stack.push(entry);
+          if (st.stack.length > MAX_HISTORY_ENTRIES) {
+            st.stack.shift();
+          }
+          st.index = st.stack.length - 1;
+        }
+        st.lastPushAt = opts?.coalesce ? nowMs : 0;
+        setHistoryRev((r) => r + 1);
+      }
+
+      const nowIso = new Date().toISOString();
+      const nextWs: WorkspaceData = {
+        ...latestWs,
+        memos: (latestWs.memos ?? []).map((m) =>
+          m.id === memo.id
+            ? {
+                ...m,
+                mindmapConnections: nextConnections,
+                ...(pushHistory ? { updatedAt: nowIso } : {}),
+              }
+            : m
+        ),
+      };
+      workspaceRef.current = nextWs;
+      onUpdateRef.current(nextWs);
+    },
+    [activeMemo?.id, ensureMemoHistory]
+  );
+
+  const handleCommitNodeOffsets = useCallback(
+    (
+      nextOffsets: Record<string, { dx: number; dy: number }>,
+      opts?: { pushHistory?: boolean; coalesce?: boolean }
+    ) => {
+      const latestWs = workspaceRef.current;
+      const memo = (latestWs.memos ?? []).find((m) => m.id === activeMemo?.id);
+      if (!memo) return;
+
+      const pushHistory = opts?.pushHistory !== false;
+      if (pushHistory) {
+        const st = ensureMemoHistory(memo);
+        const nowMs = Date.now();
+        const entry: MemoHistoryEntry = {
+          content: memo.content,
+          selStart: memo.content.length,
+          selEnd: memo.content.length,
+          canvasImages: memo.mindmapCanvasImages
+            ? memo.mindmapCanvasImages.map((img) => ({ ...img }))
+            : [],
+          connections: memo.mindmapConnections
+            ? memo.mindmapConnections.map((c) => ({ ...c }))
+            : [],
+          nodeOffsets: { ...nextOffsets },
+          groups: memo.mindmapGroups
+            ? memo.mindmapGroups.map((g) => ({ ...g }))
+            : [],
+        };
+        if (opts?.coalesce && st.index > 0 && nowMs - st.lastPushAt < 500) {
+          st.stack[st.index] = entry;
+        } else {
+          st.stack = st.stack.slice(0, st.index + 1);
+          st.stack.push(entry);
+          if (st.stack.length > MAX_HISTORY_ENTRIES) {
+            st.stack.shift();
+          }
+          st.index = st.stack.length - 1;
+        }
+        st.lastPushAt = opts?.coalesce ? nowMs : 0;
+        setHistoryRev((r) => r + 1);
+      }
+
+      const nowIso = new Date().toISOString();
+      const nextWs: WorkspaceData = {
+        ...latestWs,
+        memos: (latestWs.memos ?? []).map((m) =>
+          m.id === memo.id
+            ? {
+                ...m,
+                mindmapNodeOffsets: nextOffsets,
+                ...(pushHistory ? { updatedAt: nowIso } : {}),
+              }
+            : m
+        ),
+      };
+      workspaceRef.current = nextWs;
+      onUpdateRef.current(nextWs);
+    },
+    [activeMemo?.id, ensureMemoHistory]
+  );
+
+  const handleCommitGroups = useCallback(
+    (
+      nextGroups: MindMapGroup[],
+      opts?: { pushHistory?: boolean; coalesce?: boolean }
+    ) => {
+      const latestWs = workspaceRef.current;
+      const memo = (latestWs.memos ?? []).find((m) => m.id === activeMemo?.id);
+      if (!memo) return;
+
+      const pushHistory = opts?.pushHistory !== false;
+      if (pushHistory) {
+        const st = ensureMemoHistory(memo);
+        const nowMs = Date.now();
+        const entry: MemoHistoryEntry = {
+          content: memo.content,
+          selStart: memo.content.length,
+          selEnd: memo.content.length,
+          canvasImages: memo.mindmapCanvasImages
+            ? memo.mindmapCanvasImages.map((img) => ({ ...img }))
+            : [],
+          connections: memo.mindmapConnections
+            ? memo.mindmapConnections.map((c) => ({ ...c }))
+            : [],
+          nodeOffsets: memo.mindmapNodeOffsets
+            ? { ...memo.mindmapNodeOffsets }
+            : {},
+          groups: nextGroups.map((g) => ({ ...g })),
+        };
+        if (opts?.coalesce && st.index > 0 && nowMs - st.lastPushAt < 500) {
+          st.stack[st.index] = entry;
+        } else {
+          st.stack = st.stack.slice(0, st.index + 1);
+          st.stack.push(entry);
+          if (st.stack.length > MAX_HISTORY_ENTRIES) {
+            st.stack.shift();
+          }
+          st.index = st.stack.length - 1;
+        }
+        st.lastPushAt = opts?.coalesce ? nowMs : 0;
+        setHistoryRev((r) => r + 1);
+      }
+
+      const nowIso = new Date().toISOString();
+      const nextWs: WorkspaceData = {
+        ...latestWs,
+        memos: (latestWs.memos ?? []).map((m) =>
+          m.id === memo.id
+            ? {
+                ...m,
+                mindmapGroups: nextGroups,
+                ...(pushHistory ? { updatedAt: nowIso } : {}),
+              }
+            : m
+        ),
+      };
+      workspaceRef.current = nextWs;
+      onUpdateRef.current(nextWs);
+    },
+    [activeMemo?.id, ensureMemoHistory]
+  );
+
+  const handleCommitCanvasBatch = useCallback(
+    (
+      patch: {
+        canvasImages?: MindMapCanvasImage[];
+        connections?: MindMapConnection[];
+        nodeOffsets?: Record<string, { dx: number; dy: number }>;
+        groups?: MindMapGroup[];
+      },
+      opts?: { pushHistory?: boolean }
+    ) => {
+      const latestWs = workspaceRef.current;
+      const memo = (latestWs.memos ?? []).find((m) => m.id === activeMemo?.id);
+      if (!memo) return;
+
+      const nextCanvasImages =
+        patch.canvasImages ?? memo.mindmapCanvasImages ?? [];
+      const nextConnections =
+        patch.connections ?? memo.mindmapConnections ?? [];
+      const nextNodeOffsets =
+        patch.nodeOffsets ?? memo.mindmapNodeOffsets ?? {};
+      const nextGroups = patch.groups ?? memo.mindmapGroups ?? [];
+
+      const pushHistory = opts?.pushHistory !== false;
+      if (pushHistory) {
+        const st = ensureMemoHistory(memo);
+        const entry: MemoHistoryEntry = {
+          content: memo.content,
+          selStart: memo.content.length,
+          selEnd: memo.content.length,
+          canvasImages: nextCanvasImages.map((img) => ({ ...img })),
+          connections: nextConnections.map((c) => ({ ...c })),
+          nodeOffsets: { ...nextNodeOffsets },
+          groups: nextGroups.map((g) => ({ ...g })),
+        };
+        st.stack = st.stack.slice(0, st.index + 1);
+        st.stack.push(entry);
+        if (st.stack.length > MAX_HISTORY_ENTRIES) {
+          st.stack.shift();
+        }
+        st.index = st.stack.length - 1;
+        st.lastPushAt = 0;
+        setHistoryRev((r) => r + 1);
+      }
+
+      const nowIso = new Date().toISOString();
+      const nextWs: WorkspaceData = {
+        ...latestWs,
+        memos: (latestWs.memos ?? []).map((m) =>
+          m.id === memo.id
+            ? {
+                ...m,
+                ...(patch.canvasImages !== undefined
+                  ? { mindmapCanvasImages: nextCanvasImages }
+                  : {}),
+                ...(patch.connections !== undefined
+                  ? { mindmapConnections: nextConnections }
+                  : {}),
+                ...(patch.nodeOffsets !== undefined
+                  ? { mindmapNodeOffsets: nextNodeOffsets }
+                  : {}),
+                ...(patch.groups !== undefined
+                  ? { mindmapGroups: nextGroups }
+                  : {}),
+                ...(pushHistory ? { updatedAt: nowIso } : {}),
+              }
+            : m
+        ),
+      };
+      workspaceRef.current = nextWs;
+      onUpdateRef.current(nextWs);
+    },
+    [activeMemo?.id, ensureMemoHistory]
+  );
+
+  const handleInsertCanvasImageFiles = useCallback(
+    async (
+      files: File[],
+      worldPos: { x: number; y: number },
+      sources?: (MindMapImageSource | undefined)[]
+    ): Promise<string[]> => {
+      if (files.length === 0 || !activeMemo) return [];
+      setSavingImage(true);
+      try {
+        const customDir = workspaceRef.current.settings.customDataDir;
+        const prepared: {
+          src: string;
+          alt: string;
+          aspectRatio?: number;
+          source?: MindMapImageSource;
+        }[] = [];
+
+        for (let idx = 0; idx < files.length; idx++) {
+          const file = files[idx];
+          const { dataUrl, ext } = await readMemoImageFileAsDataUrl(file);
+          const [savedSrc, aspectRatio] = await Promise.all([
+            saveMemoImage(dataUrl, ext, customDir),
+            probeDataUrlAspectRatio(dataUrl),
+          ]);
+          const providedSource = sources?.[idx];
+          const cleanAlt =
+            providedSource?.title?.trim() ||
+            (file.name && !/^image\./i.test(file.name)
+              ? file.name.replace(/\.[^.]+$/, "").slice(0, 40)
+              : "图片");
+          const fallbackSource: MindMapImageSource = providedSource ?? {
+            originType:
+              file.name && !/^image\.(png|jpe?g|webp|gif|bmp)$/i.test(file.name)
+                ? "file"
+                : "clipboard",
+            fileName:
+              file.name && !/^image\.(png|jpe?g|webp|gif|bmp)$/i.test(file.name)
+                ? file.name
+                : undefined,
+            capturedAt: new Date().toISOString(),
+          };
+          prepared.push({
+            src: savedSrc,
+            alt: cleanAlt || "图片",
+            aspectRatio,
+            source: fallbackSource,
+          });
+        }
+        if (prepared.length === 0) return [];
+
+        const latestWs = workspaceRef.current;
+        const latestMemo = (latestWs.memos ?? []).find(
+          (m) => m.id === activeMemo.id
+        );
+        if (!latestMemo) return [];
+
+        const existing = latestMemo.mindmapCanvasImages ?? [];
+        const maxZ = existing.reduce((m, i) => Math.max(m, i.zIndex ?? 0), 0);
+        const gap = 18;
+        let cursorX = Math.round(worldPos.x);
+        const baseY = Math.round(worldPos.y);
+
+        const created: MindMapCanvasImage[] = prepared.map((item, idx) => {
+          const width = DEFAULT_CANVAS_IMG_WIDTH;
+          const imgObj: MindMapCanvasImage = {
+            id: uid("cimg"),
+            src: item.src,
+            alt: item.alt,
+            x: cursorX,
+            y: baseY,
+            width,
+            aspectRatio: item.aspectRatio,
+            zIndex: maxZ + idx + 1,
+            source: item.source,
+          };
+          cursorX += width + gap;
+          return imgObj;
+        });
+
+        handleCommitCanvasImages([...existing, ...created], {
+          pushHistory: true,
+        });
+        onNotify(
+          created.length > 1
+            ? `已粘贴 ${created.length} 张自由图片到画布`
+            : "已粘贴图片到画布（可自由拖拽与调整大小）"
+        );
+        return created.map((c) => c.id);
+      } catch {
+        onNotify("粘贴图片失败");
+        return [];
+      } finally {
+        setSavingImage(false);
+      }
+    },
+    [activeMemo, handleCommitCanvasImages, onNotify]
   );
 
   const canUndo = useMemo(() => {
@@ -1238,8 +1900,69 @@ export const MemosView: React.FC<MemosViewProps> = ({
   }, [activeMemo, historyRev]);
 
   const isPreviewTarget =
-    editorMode === "preview" ||
-    (editorMode === "split" && activePane === "preview");
+    effectiveEditorMode === "preview" ||
+    (effectiveEditorMode === "split" && activePane === "preview");
+
+  const handleCommitTree = useCallback(
+    (
+      nextTree: MindMapNode,
+      opts?: { coalesce?: boolean; selectId?: string }
+    ) => {
+      const latestWs = workspaceRef.current;
+      const memo = (latestWs.memos ?? []).find((m) => m.id === activeMemo?.id);
+      if (!memo) return;
+      const nextMarkdown = serializeTreeToMarkdown(nextTree);
+      treeCacheRef.current = {
+        memoId: memo.id,
+        title: memo.title,
+        content: nextMarkdown,
+        tree: nextTree,
+      };
+      commitMemoContent(memo, nextMarkdown, { coalesce: opts?.coalesce });
+      if (opts?.selectId) {
+        setOutlineSelectedId(opts.selectId);
+      }
+    },
+    [activeMemo?.id, commitMemoContent]
+  );
+
+  const handleInsertTreeImages = useCallback(
+    async (targetNodeId: string, files: File[]) => {
+      if (files.length === 0 || !activeMemo) return;
+      setSavingImage(true);
+      try {
+        const customDir = workspaceRef.current.settings.customDataDir;
+        const savedImages = await saveFilesAsMindMapImages(files, customDir);
+        if (savedImages.length === 0) return;
+
+        const latestWs = workspaceRef.current;
+        const latestMemo = (latestWs.memos ?? []).find(
+          (m) => m.id === activeMemo.id
+        );
+        if (!latestMemo) return;
+
+        const baseTree =
+          treeCacheRef.current &&
+          treeCacheRef.current.memoId === latestMemo.id &&
+          treeCacheRef.current.content === latestMemo.content
+            ? treeCacheRef.current.tree
+            : parseMarkdownToTree(latestMemo.title, latestMemo.content);
+
+        const nextTree = appendImagesToNode(baseTree, targetNodeId, savedImages);
+        handleCommitTree(nextTree, { selectId: targetNodeId });
+        onNotify(
+          savedImages.length > 1
+            ? `已插入 ${savedImages.length} 张图片到当前节点`
+            : "已插入图片到当前节点"
+        );
+      } catch {
+        onNotify("插入图片失败");
+      } finally {
+        setSavingImage(false);
+      }
+    },
+    [activeMemo, handleCommitTree, onNotify]
+  );
 
   const handleUndo = useCallback(() => {
     if (!activeMemo) return;
@@ -1249,14 +1972,28 @@ export const MemosView: React.FC<MemosViewProps> = ({
     st.lastPushAt = 0;
     const target = st.stack[st.index];
     setHistoryRev((r) => r + 1);
-    patchMemo(activeMemo.id, { content: target.content });
+    patchMemo(activeMemo.id, {
+      content: target.content,
+      ...(target.canvasImages !== undefined
+        ? { mindmapCanvasImages: target.canvasImages }
+        : {}),
+      ...(target.connections !== undefined
+        ? { mindmapConnections: target.connections }
+        : {}),
+      ...(target.nodeOffsets !== undefined
+        ? { mindmapNodeOffsets: target.nodeOffsets }
+        : {}),
+      ...(target.groups !== undefined
+        ? { mindmapGroups: target.groups }
+        : {}),
+    });
     const range = computeLineRangeFromOffsets(
       target.content,
       target.selStart,
       target.selEnd
     );
     setActiveLineRange(range);
-    if (!isPreviewTarget) {
+    if (!isPreviewTarget && isMarkdownEditorMode) {
       window.requestAnimationFrame(() => {
         const ta = textareaRef.current;
         if (ta) {
@@ -1267,7 +2004,7 @@ export const MemosView: React.FC<MemosViewProps> = ({
         }
       });
     }
-  }, [activeMemo, isPreviewTarget]);
+  }, [activeMemo, isPreviewTarget, isMarkdownEditorMode, patchMemo]);
 
   const handleRedo = useCallback(() => {
     if (!activeMemo) return;
@@ -1277,14 +2014,28 @@ export const MemosView: React.FC<MemosViewProps> = ({
     st.lastPushAt = 0;
     const target = st.stack[st.index];
     setHistoryRev((r) => r + 1);
-    patchMemo(activeMemo.id, { content: target.content });
+    patchMemo(activeMemo.id, {
+      content: target.content,
+      ...(target.canvasImages !== undefined
+        ? { mindmapCanvasImages: target.canvasImages }
+        : {}),
+      ...(target.connections !== undefined
+        ? { mindmapConnections: target.connections }
+        : {}),
+      ...(target.nodeOffsets !== undefined
+        ? { mindmapNodeOffsets: target.nodeOffsets }
+        : {}),
+      ...(target.groups !== undefined
+        ? { mindmapGroups: target.groups }
+        : {}),
+    });
     const range = computeLineRangeFromOffsets(
       target.content,
       target.selStart,
       target.selEnd
     );
     setActiveLineRange(range);
-    if (!isPreviewTarget) {
+    if (!isPreviewTarget && isMarkdownEditorMode) {
       window.requestAnimationFrame(() => {
         const ta = textareaRef.current;
         if (ta) {
@@ -1295,7 +2046,7 @@ export const MemosView: React.FC<MemosViewProps> = ({
         }
       });
     }
-  }, [activeMemo, isPreviewTarget]);
+  }, [activeMemo, isPreviewTarget, isMarkdownEditorMode, patchMemo]);
 
   const handlePreviewReplaceLines = useCallback(
     (
@@ -2024,10 +2775,12 @@ export const MemosView: React.FC<MemosViewProps> = ({
     [commitMemoContent, filter, onNotify, onSelectMemo]
   );
 
-  // Support Ctrl+V image paste in preview editable blocks or when no input is focused
+  // Support Ctrl+V image paste in preview editable blocks, outline, or when no input is focused
   useEffect(() => {
     const onWindowPaste = (e: ClipboardEvent) => {
       if (trashOpen) return;
+      // MindMapView handles its own capture-phase paste onto the selected node
+      if (effectiveEditorMode === "mindmap") return;
       const active = document.activeElement;
       if (
         active &&
@@ -2040,6 +2793,10 @@ export const MemosView: React.FC<MemosViewProps> = ({
       const files = extractImageFilesFromTransfer(e.clipboardData);
       if (files.length === 0) return;
       e.preventDefault();
+      if (effectiveEditorMode === "outline" && activeMemo) {
+        void handleInsertTreeImages(outlineSelectedId ?? "root", files);
+        return;
+      }
       if (activeMemo && activeLineRange) {
         const { blockEnd } = lineRangeToCharOffsets(
           activeMemo.content,
@@ -2086,6 +2843,9 @@ export const MemosView: React.FC<MemosViewProps> = ({
   }, [
     activeMemo,
     activeLineRange,
+    effectiveEditorMode,
+    outlineSelectedId,
+    handleInsertTreeImages,
     commitMemoContent,
     trashOpen,
     insertImageFiles,
@@ -2393,6 +3153,12 @@ export const MemosView: React.FC<MemosViewProps> = ({
             {memo.dailyDate && (
               <BookOpen className="h-3 w-3 shrink-0 text-primary/80" />
             )}
+            {!memo.dailyDate && memo.editorMode === "mindmap" && (
+              <Network className="h-3 w-3 shrink-0 text-primary/80" />
+            )}
+            {!memo.dailyDate && memo.editorMode === "outline" && (
+              <ListTree className="h-3 w-3 shrink-0 text-primary/80" />
+            )}
             <span className="truncate text-[13px] font-medium text-foreground">
               {memo.title.trim() || "未命名笔记"}
             </span>
@@ -2637,6 +3403,16 @@ export const MemosView: React.FC<MemosViewProps> = ({
           </Button>
           <Button
             type="button"
+            variant="secondary"
+            size="default"
+            onClick={() => createMindMapMemo()}
+            title="新建幕布风格思维导图笔记（支持节点插图与大纲切换）"
+          >
+            <Network className="h-3.5 w-3.5 text-primary" />
+            <span className="hidden sm:inline">思维导图</span>
+          </Button>
+          <Button
+            type="button"
             size="default"
             onClick={() => createMemo()}
           >
@@ -2651,7 +3427,8 @@ export const MemosView: React.FC<MemosViewProps> = ({
         ref={workspaceSplitRef}
         className="flex flex-1 flex-col md:flex-row overflow-hidden"
       >
-        {/* Left List & Folder Pane */}
+        {/* Left List & Folder Pane (collapsible) */}
+        {!sidebarCollapsed && (
         <aside
           style={isMdUp ? { width: sidebarWidth } : undefined}
           className="flex max-h-[38vh] md:max-h-none w-full shrink-0 flex-col border-b md:border-b-0 bg-surface/35 overflow-hidden"
@@ -2839,15 +3616,22 @@ export const MemosView: React.FC<MemosViewProps> = ({
                     还没有笔记
                   </p>
                   <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                    支持 Markdown 排版、文件夹分组与证书/会员到期提醒
+                    支持 Markdown 排版、幕布式大纲与思维导图、图片插入与到期提醒
                   </p>
                   <div className="mt-4 grid w-full grid-cols-2 gap-2">
                     <button
                       type="button"
                       onClick={openOrCreateTodayNote}
-                      className="col-span-2 rounded-md border border-primary/35 bg-primary/10 px-2.5 py-2 text-xs font-medium text-primary transition-colors hover:bg-primary/15"
+                      className="rounded-md border border-primary/35 bg-primary/10 px-2.5 py-2 text-xs font-medium text-primary transition-colors hover:bg-primary/15"
                     >
-                      + 今日日常笔记
+                      + 今日笔记
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => createMindMapMemo()}
+                      className="rounded-md border border-primary/35 bg-primary/10 px-2.5 py-2 text-xs font-medium text-primary transition-colors hover:bg-primary/15"
+                    >
+                      + 思维导图
                     </button>
                     {QUICK_TEMPLATES.map((tpl) => (
                       <button
@@ -3117,7 +3901,7 @@ export const MemosView: React.FC<MemosViewProps> = ({
 
                     {(isFiltering || !ungroupedCollapsed) &&
                       (ungroupedMemos.length > 0 ? (
-                        <div className="space-y-1">
+                        <div className="ml-2.5 space-y-1 border-l border-border/60 pl-2">
                           {ungroupedMemos.map((memo) => renderMemoRow(memo))}
                         </div>
                       ) : draggingMemoId !== null ? (
@@ -3157,8 +3941,10 @@ export const MemosView: React.FC<MemosViewProps> = ({
             </button>
           </div>
         </aside>
+        )}
 
         {/* Resizable Handle between Sidebar and Detail Pane */}
+        {!sidebarCollapsed && (
         <div
           role="separator"
           aria-orientation="vertical"
@@ -3184,30 +3970,180 @@ export const MemosView: React.FC<MemosViewProps> = ({
             }`}
           />
         </div>
+        )}
 
         {/* Right Detail / Markdown Page Pane */}
         <section className="flex min-w-0 flex-1 flex-col overflow-hidden bg-background">
           {!activeMemo ? (
-            <div className="flex flex-1 flex-col items-center justify-center px-6 text-center text-xs text-muted-foreground">
+            <div className="relative flex flex-1 flex-col items-center justify-center px-6 text-center text-xs text-muted-foreground">
+              {sidebarCollapsed && (
+                <button
+                  type="button"
+                  onClick={toggleSidebarCollapsed}
+                  title="展开笔记列表"
+                  className="absolute left-3 top-3 inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-surface/70 px-2 text-xs text-foreground hover:bg-accent"
+                >
+                  <PanelLeftOpen className="h-3.5 w-3.5" />
+                  <span>展开列表</span>
+                </button>
+              )}
               <p>选择左侧笔记查看，或点击右上角「今日笔记」/「新建笔记」</p>
             </div>
           ) : (
             <>
-              {/* Title Header + Mode Switch + Actions */}
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 px-5 py-2.5">
-                <input
-                  ref={titleInputRef}
-                  type="text"
-                  value={activeMemo.title}
-                  onChange={(e) =>
-                    patchMemo(activeMemo.id, { title: e.target.value })
-                  }
-                  placeholder="输入笔记标题..."
-                  className="min-w-[180px] flex-1 bg-transparent text-base font-semibold tracking-[-0.01em] text-foreground placeholder:text-muted-foreground/50 focus:outline-none"
-                />
+              {/* Unified Compact Row 1: Sidebar Toggle + Title + Inline Metadata + Mode Switch + Actions */}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 px-3.5 py-1.5">
+                <div className="flex min-w-[160px] flex-1 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={toggleSidebarCollapsed}
+                    title={sidebarCollapsed ? "展开左侧笔记列表" : "折叠左侧笔记列表"}
+                    aria-label={sidebarCollapsed ? "展开左侧笔记列表" : "折叠左侧笔记列表"}
+                    className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  >
+                    {sidebarCollapsed ? (
+                      <PanelLeftOpen className="h-4 w-4 text-primary" />
+                    ) : (
+                      <PanelLeftClose className="h-4 w-4" />
+                    )}
+                  </button>
 
-                <div className="flex shrink-0 items-center gap-2">
-                  {/* 3-way Markdown Mode Segmented Control */}
+                  <input
+                    ref={titleInputRef}
+                    type="text"
+                    value={activeMemo.title}
+                    onChange={(e) =>
+                      patchMemo(activeMemo.id, { title: e.target.value })
+                    }
+                    placeholder="输入笔记标题..."
+                    className="min-w-[120px] flex-1 bg-transparent text-[15px] font-semibold tracking-[-0.01em] text-foreground placeholder:text-muted-foreground/50 focus:outline-none"
+                  />
+                </div>
+
+                <div className="flex flex-wrap shrink-0 items-center gap-1.5">
+                  {/* Inline Compact Metadata Pills (Folder / Tag / Expiry) */}
+                  {folders.length > 0 && (
+                    <div className="inline-flex items-center gap-0.5 rounded-md border border-border/65 bg-surface/40 pl-1.5 pr-0.5">
+                      <Folder className="h-3 w-3 shrink-0 text-muted-foreground" />
+                      <CustomSelect
+                        value={activeFolderValue}
+                        onChange={(val) =>
+                          moveMemoToFolder(activeMemo.id, val || undefined)
+                        }
+                        options={[
+                          { value: "", label: "未分组" },
+                          ...folders.map((f) => ({ value: f.id, label: f.name })),
+                        ]}
+                        className="h-6 min-w-[60px] border-0 bg-transparent px-1 text-[11.5px] shadow-none"
+                        ariaLabel="选择文件夹"
+                      />
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setCustomTagInput(activeMemo.tag);
+                      toggleAnchoredMenu("memoTag", e.currentTarget, 196);
+                    }}
+                    title="修改笔记标签"
+                    className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11.5px] transition-colors ${
+                      activeMemo.tag.trim()
+                        ? "border-border/65 bg-surface/40 text-foreground hover:border-primary/40 hover:bg-accent/50"
+                        : "border-dashed border-border text-muted-foreground hover:border-foreground/30 hover:text-foreground"
+                    }`}
+                  >
+                    <Tag className="h-3 w-3 text-muted-foreground" />
+                    <span className="max-w-[72px] truncate">
+                      {activeMemo.tag.trim() || "标签"}
+                    </span>
+                    <ChevronDown className="h-2.5 w-2.5 opacity-60" />
+                  </button>
+
+                  {!activeMemo.expiresAt && !editingExpiry ? (
+                    <button
+                      type="button"
+                      onClick={() => setEditingExpiry(true)}
+                      title="添加到期提醒"
+                      aria-label="添加到期提醒"
+                      className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-dashed border-border/75 text-muted-foreground transition-colors hover:border-foreground/30 hover:bg-accent/40 hover:text-foreground"
+                    >
+                      <CalendarClock className="h-3.5 w-3.5" />
+                    </button>
+                  ) : (
+                    <div className="inline-flex items-center gap-1">
+                      <DatePicker
+                        value={activeMemo.expiresAt ?? ""}
+                        onChange={(val) => {
+                          patchMemo(activeMemo.id, {
+                            expiresAt: val || undefined,
+                            ...(val ? {} : { renewDays: undefined }),
+                          });
+                          if (!val) setEditingExpiry(false);
+                        }}
+                        autoOpen={editingExpiry && !activeMemo.expiresAt}
+                        onOpenChange={(open) => {
+                          if (!open && !activeMemo.expiresAt) {
+                            setEditingExpiry(false);
+                          }
+                        }}
+                        placeholder="到期日"
+                        clearable
+                        ariaLabel="选择到期日"
+                        className="h-6 w-auto min-w-[112px] border-border/70 bg-surface/40 px-1.5 text-[11.5px]"
+                      />
+                      {activeDaysLeft !== null && (
+                        <span
+                          className={`rounded border px-1.5 py-0.5 font-mono text-[10.5px] leading-none ${getExpiryBadgeClass(
+                            activeUrgency
+                          )}`}
+                        >
+                          {formatExpiryLabel(activeDaysLeft)}
+                        </span>
+                      )}
+                      {activeMemo.expiresAt && (
+                        <>
+                          <CustomSelect
+                            value={
+                              activeMemo.renewDays !== undefined
+                                ? String(activeMemo.renewDays)
+                                : ""
+                            }
+                            onChange={(val) => {
+                              patchMemo(activeMemo.id, {
+                                renewDays: val ? Number(val) : undefined,
+                              });
+                            }}
+                            options={[
+                              { value: "", label: "不续期" },
+                              ...RENEW_DAY_PRESETS.map((p) => ({
+                                value: String(p.days),
+                                label: p.label,
+                              })),
+                            ]}
+                            className="h-6 min-w-[72px] border-border/70 bg-surface/40 px-1.5 text-[11px]"
+                            ariaLabel="自动续期周期"
+                          />
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => handleRenewMemo(activeMemo)}
+                            className="h-6 px-1.5 text-[11px]"
+                            title={`续期 +${activeMemo.renewDays || 365}天`}
+                          >
+                            <RefreshCw className="h-3 w-3" />
+                            <span>+{activeMemo.renewDays || 365}天</span>
+                          </Button>
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="mx-0.5 h-3.5 w-px bg-border" />
+
+                  {/* 5-way Note View Mode Segmented Control (Markdown + Mubu Outline & MindMap) */}
                   <div
                     className="flex items-center rounded-md border border-border bg-surface p-0.5"
                     onMouseLeave={() => setToolbarTip(null)}
@@ -3217,39 +4153,47 @@ export const MemosView: React.FC<MemosViewProps> = ({
                         { id: "edit", label: "编辑模式", icon: Pencil },
                         { id: "split", label: "分栏模式", icon: Columns2 },
                         { id: "preview", label: "预览模式", icon: Eye },
+                        { id: "outline", label: "大纲模式 (幕布)", icon: ListTree },
+                        { id: "mindmap", label: "思维导图", icon: Network },
                       ] as const
-                    ).map((m) => {
+                    ).map((m, idx) => {
                       const Icon = m.icon;
-                      const isActive = editorMode === m.id;
+                      const isActive = effectiveEditorMode === m.id;
                       return (
-                        <button
-                          key={m.id}
-                          type="button"
-                          aria-label={m.label}
-                          aria-pressed={isActive}
-                          onClick={() => {
-                            setToolbarTip(null);
-                            changeEditorMode(m.id);
-                          }}
-                          onMouseEnter={(e) => {
-                            const rect = e.currentTarget.getBoundingClientRect();
-                            setToolbarTip({
-                              label: m.label,
-                              x: Math.max(
-                                64,
-                                Math.min(rect.left + rect.width / 2, window.innerWidth - 64)
-                              ),
-                              y: rect.bottom + 6,
-                            });
-                          }}
-                          className={`inline-flex h-6 w-6 items-center justify-center rounded-[4px] transition-colors ${
-                            isActive
-                              ? "bg-card text-foreground shadow-card-rest"
-                              : "text-muted-foreground hover:text-foreground"
-                          }`}
-                        >
-                          <Icon className="h-3.5 w-3.5" />
-                        </button>
+                        <React.Fragment key={m.id}>
+                          {idx === 3 && (
+                            <div className="mx-0.5 h-3.5 w-px bg-border/80" />
+                          )}
+                          <button
+                            type="button"
+                            aria-label={m.label}
+                            aria-pressed={isActive}
+                            onClick={() => {
+                              setToolbarTip(null);
+                              changeEditorMode(m.id);
+                            }}
+                            onMouseEnter={(e) => {
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              setToolbarTip({
+                                label: m.label,
+                                x: Math.max(
+                                  64,
+                                  Math.min(rect.left + rect.width / 2, window.innerWidth - 64)
+                                ),
+                                y: rect.bottom + 6,
+                              });
+                            }}
+                            className={`inline-flex h-6 w-6 items-center justify-center rounded-[4px] transition-colors ${
+                              isActive
+                                ? m.id === "mindmap" || m.id === "outline"
+                                  ? "bg-primary/15 text-primary shadow-card-rest"
+                                  : "bg-card text-foreground shadow-card-rest"
+                                : "text-muted-foreground hover:text-foreground"
+                            }`}
+                          >
+                            <Icon className="h-3.5 w-3.5" />
+                          </button>
+                        </React.Fragment>
                       );
                     })}
                   </div>
@@ -3302,129 +4246,8 @@ export const MemosView: React.FC<MemosViewProps> = ({
                 </div>
               </div>
 
-              {/* Minimal Capsule Properties Row */}
-              <div className="flex flex-wrap items-center gap-1.5 border-b border-border/50 bg-surface/20 px-5 py-1.5 text-xs">
-                {/* Folder Capsule */}
-                {folders.length > 0 && (
-                  <div className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-background/80 pl-2 pr-0.5">
-                    <Folder className="h-3 w-3 shrink-0 text-muted-foreground" />
-                    <CustomSelect
-                      value={activeFolderValue}
-                      onChange={(val) =>
-                        moveMemoToFolder(activeMemo.id, val || undefined)
-                      }
-                      options={[
-                        { value: "", label: "未分组" },
-                        ...folders.map((f) => ({ value: f.id, label: f.name })),
-                      ]}
-                      className="h-6 min-w-[72px] border-0 bg-transparent px-1 text-xs shadow-none"
-                      ariaLabel="选择文件夹"
-                    />
-                  </div>
-                )}
-
-                {/* Tag Capsule (click to pick or type custom tag) */}
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setCustomTagInput(activeMemo.tag);
-                    toggleAnchoredMenu("memoTag", e.currentTarget, 196);
-                  }}
-                  className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-xs transition-colors ${
-                    activeMemo.tag.trim()
-                      ? "border-border/70 bg-background/80 text-foreground hover:border-primary/40 hover:bg-accent/50"
-                      : "border-dashed border-border text-muted-foreground hover:border-foreground/30 hover:text-foreground"
-                  }`}
-                >
-                  <Tag className="h-3 w-3 text-muted-foreground" />
-                  <span>{activeMemo.tag.trim() || "添加标签"}</span>
-                  <ChevronDown className="h-3 w-3 opacity-60" />
-                </button>
-
-                {/* On-demand Expiry Capsule */}
-                {!activeMemo.expiresAt && !editingExpiry ? (
-                  <button
-                    type="button"
-                    onClick={() => setEditingExpiry(true)}
-                    className="inline-flex h-6 items-center gap-1 rounded-md border border-dashed border-border/80 px-2 text-xs text-muted-foreground transition-colors hover:border-foreground/30 hover:bg-accent/40 hover:text-foreground"
-                  >
-                    <CalendarClock className="h-3 w-3" />
-                    <span>+ 到期提醒</span>
-                  </button>
-                ) : (
-                  <div className="inline-flex flex-wrap items-center gap-1.5">
-                    <DatePicker
-                      value={activeMemo.expiresAt ?? ""}
-                      onChange={(val) => {
-                        patchMemo(activeMemo.id, {
-                          expiresAt: val || undefined,
-                          ...(val ? {} : { renewDays: undefined }),
-                        });
-                        if (!val) setEditingExpiry(false);
-                      }}
-                      autoOpen={editingExpiry && !activeMemo.expiresAt}
-                      onOpenChange={(open) => {
-                        if (!open && !activeMemo.expiresAt) {
-                          setEditingExpiry(false);
-                        }
-                      }}
-                      placeholder="选择到期日"
-                      clearable
-                      ariaLabel="选择到期日"
-                      className="h-6 w-auto min-w-[128px] border-border/70 bg-background/80 px-2 text-xs"
-                    />
-
-                    {activeDaysLeft !== null && (
-                      <span
-                        className={`rounded border px-1.5 py-0.5 font-mono text-[11px] leading-none ${getExpiryBadgeClass(
-                          activeUrgency
-                        )}`}
-                      >
-                        {formatExpiryLabel(activeDaysLeft)}
-                      </span>
-                    )}
-
-                    {activeMemo.expiresAt && (
-                      <>
-                        <CustomSelect
-                          value={
-                            activeMemo.renewDays !== undefined
-                              ? String(activeMemo.renewDays)
-                              : ""
-                          }
-                          onChange={(val) => {
-                            patchMemo(activeMemo.id, {
-                              renewDays: val ? Number(val) : undefined,
-                            });
-                          }}
-                          options={[
-                            { value: "", label: "不自动续期" },
-                            ...RENEW_DAY_PRESETS.map((p) => ({
-                              value: String(p.days),
-                              label: p.label,
-                            })),
-                          ]}
-                          className="h-6 min-w-[96px] border-border/70 bg-background/80 px-2 text-xs"
-                          ariaLabel="自动续期周期"
-                        />
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="sm"
-                          onClick={() => handleRenewMemo(activeMemo)}
-                          className="h-6 px-2 text-[11px]"
-                        >
-                          <RefreshCw className="h-3 w-3" />
-                          续期 +{activeMemo.renewDays || 365}天
-                        </Button>
-                      </>
-                    )}
-                  </div>
-                )}
-              </div>
-
               {/* Streamlined Markdown Formatting Toolbar */}
+              {isMarkdownEditorMode && (
               <div
                 onMouseDown={(e) => {
                   if ((e.target as HTMLElement).tagName !== "INPUT") {
@@ -3669,6 +4492,7 @@ export const MemosView: React.FC<MemosViewProps> = ({
                   </span>
                 )}
               </div>
+              )}
 
               {toolbarTip &&
                 !openMenu &&
@@ -3995,14 +4819,14 @@ export const MemosView: React.FC<MemosViewProps> = ({
                   document.body
                 )}
 
-              {/* Editor / Split / Preview Body */}
+              {/* Editor / Split / Preview / Outline / MindMap Body */}
               <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-                {editorMode === "edit" &&
+                {effectiveEditorMode === "edit" &&
                   renderMirroredEditor(
                     `支持 Markdown 语法（可直接 Ctrl+V 粘贴截图或拖入图片）：\n## 今日重点 / 运维记录\n- [ ] 待办事项\n- 腾讯云 A (10.0.0.2) -> B (10.0.0.8:8080)\n\n| 字段 | 值 |\n| --- | --- |\n| 域名 | example.com |`
                   )}
 
-                {editorMode === "preview" && (
+                {effectiveEditorMode === "preview" && (
                   <div
                     onDragOver={handleEditorDragOver}
                     onDragLeave={handleEditorDragLeave}
@@ -4040,7 +4864,7 @@ export const MemosView: React.FC<MemosViewProps> = ({
                   </div>
                 )}
 
-                {editorMode === "split" && (
+                {effectiveEditorMode === "split" && (
                   <div
                     ref={editorSplitRef}
                     className="flex min-h-0 flex-1 flex-col md:flex-row overflow-hidden"
@@ -4125,6 +4949,85 @@ export const MemosView: React.FC<MemosViewProps> = ({
                   </div>
                 )}
 
+                {effectiveEditorMode === "outline" && activeTree && (
+                  <OutlineEditor
+                    tree={activeTree}
+                    selectedId={outlineSelectedId}
+                    focusedRootId={outlineFocusedRootId}
+                    collapsedIds={outlineCollapsedIds}
+                    customDataDir={workspace.settings.customDataDir}
+                    onSelectNode={setOutlineSelectedId}
+                    onFocusRootChange={setOutlineFocusedRootId}
+                    onToggleCollapse={(id) =>
+                      setOutlineCollapsedIds((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(id)) next.delete(id);
+                        else next.add(id);
+                        return next;
+                      })
+                    }
+                    onExpandNode={(id) =>
+                      setOutlineCollapsedIds((prev) => {
+                        if (!prev.has(id)) return prev;
+                        const next = new Set(prev);
+                        next.delete(id);
+                        return next;
+                      })
+                    }
+                    onCommitTree={handleCommitTree}
+                    onInsertImageFiles={handleInsertTreeImages}
+                    onSwitchToMindMap={() => changeEditorMode("mindmap")}
+                    onUndo={handleUndo}
+                    onRedo={handleRedo}
+                  />
+                )}
+
+                {effectiveEditorMode === "mindmap" && activeTree && (
+                  <MindMapView
+                    memoId={activeMemo.id}
+                    memoTitle={activeMemo.title}
+                    tree={activeTree}
+                    canvasImages={activeMemo.mindmapCanvasImages ?? []}
+                    connections={activeMemo.mindmapConnections ?? []}
+                    nodeOffsets={activeMemo.mindmapNodeOffsets ?? {}}
+                    groups={activeMemo.mindmapGroups ?? []}
+                    layout={activeMemo.mindmapLayout ?? "right"}
+                    styleMode={activeMemo.mindmapStyle ?? "mubu"}
+                    customDataDir={workspace.settings.customDataDir}
+                    canUndo={canUndo}
+                    canRedo={canRedo}
+                    savingImage={savingImage}
+                    onChangeLayout={(nextLayout: MindMapLayout) =>
+                      patchMemo(
+                        activeMemo.id,
+                        { mindmapLayout: nextLayout },
+                        { silent: true }
+                      )
+                    }
+                    onChangeStyle={(nextStyle: MindMapStyle) =>
+                      patchMemo(
+                        activeMemo.id,
+                        { mindmapStyle: nextStyle },
+                        { silent: true }
+                      )
+                    }
+                    onChangeTitle={(nextTitle) =>
+                      patchMemo(activeMemo.id, { title: nextTitle })
+                    }
+                    onCommitTree={handleCommitTree}
+                    onCommitCanvasImages={handleCommitCanvasImages}
+                    onCommitConnections={handleCommitConnections}
+                    onCommitNodeOffsets={handleCommitNodeOffsets}
+                    onCommitGroups={handleCommitGroups}
+                    onCommitCanvasBatch={handleCommitCanvasBatch}
+                    onInsertImageFiles={handleInsertTreeImages}
+                    onInsertCanvasImageFiles={handleInsertCanvasImageFiles}
+                    onUndo={handleUndo}
+                    onRedo={handleRedo}
+                    onNotify={onNotify}
+                  />
+                )}
+
                 <div className="flex shrink-0 items-center justify-between border-t border-border/40 px-5 py-2 text-[11px] text-muted-foreground tabular-nums">
                   <span>
                     {activeMemo.dailyDate
@@ -4132,7 +5035,24 @@ export const MemosView: React.FC<MemosViewProps> = ({
                       : ""}
                     更新于 {formatUpdatedAt(activeMemo.updatedAt)}
                   </span>
-                  <span>{activeMemo.content.length} 字 · Markdown</span>
+                  <span>
+                    {activeTreeStats && !isMarkdownEditorMode
+                      ? (() => {
+                          const totalImgs =
+                            activeTreeStats.images +
+                            (effectiveEditorMode === "mindmap"
+                              ? (activeMemo.mindmapCanvasImages ?? []).length
+                              : 0);
+                          return `${activeTreeStats.nodes} 节点${
+                            totalImgs > 0 ? ` · ${totalImgs} 图` : ""
+                          } · ${
+                            effectiveEditorMode === "mindmap"
+                              ? "思维导图"
+                              : "幕布大纲"
+                          }`;
+                        })()
+                      : `${activeMemo.content.length} 字 · Markdown`}
+                  </span>
                 </div>
               </div>
             </>
@@ -4374,6 +5294,17 @@ export const MemosView: React.FC<MemosViewProps> = ({
                   >
                     <Plus className="h-3.5 w-3.5 text-primary" />
                     <span>在此文件夹新建笔记</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      createMindMapMemo(ctxFolder.id);
+                      setSidebarCtxMenu(null);
+                    }}
+                    className={itemCls}
+                  >
+                    <Network className="h-3.5 w-3.5 text-primary" />
+                    <span>在此文件夹新建思维导图</span>
                   </button>
                   <button
                     type="button"
