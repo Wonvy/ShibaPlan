@@ -10,6 +10,9 @@ export function createDefaultCalendarSyncConfig(): CalendarSyncConfig {
     calendarUrl: "",
     calendarName: "",
     autoSync: true,
+    bidirectional: true,
+    importColumnId: "",
+    pullIntervalMinutes: 3,
     reminderMinutes: 15,
     allDayReminderHour: 9,
     completedBehavior: "mark_done",
@@ -208,6 +211,14 @@ function normalizeWorkspace(raw: Partial<WorkspaceData>): WorkspaceData {
           calendarName:
             typeof cs.calendarName === "string" ? cs.calendarName : "",
           autoSync: cs.autoSync ?? true,
+          bidirectional: cs.bidirectional ?? true,
+          importColumnId:
+            typeof cs.importColumnId === "string" ? cs.importColumnId : "",
+          pullIntervalMinutes:
+            typeof cs.pullIntervalMinutes === "number" &&
+            cs.pullIntervalMinutes >= 0
+              ? cs.pullIntervalMinutes
+              : def.pullIntervalMinutes,
           reminderMinutes:
             typeof cs.reminderMinutes === "number"
               ? cs.reminderMinutes

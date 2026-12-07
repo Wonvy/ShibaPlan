@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CalendarSyncConfig, WorkspaceData } from "../types";
 import {
+  applyPulledCalendarEvents,
   CalDavSyncResult,
   collectCalendarSyncEvents,
   computeCalendarSyncFingerprint,
@@ -29,6 +30,8 @@ export function useCalendarSync({
   const [syncing, setSyncing] = useState(false);
   const syncingRef = useRef(false);
   const lastFingerprintRef = useRef<string | null>(null);
+  const lastPullTimestampRef = useRef<number>(0);
+  const initialStartupPullDoneRef = useRef(false);
   const workspaceRef = useRef(workspace);
   workspaceRef.current = workspace;
 
@@ -90,34 +93,52 @@ export function useCalendarSync({
           calendarUrl: activeConfig.calendarUrl,
           events,
           forceFull: Boolean(options?.forceFull),
+          bidirectional: activeConfig.bidirectional ?? true,
           customDataDir: ws.settings.customDataDir,
         });
+
+        lastPullTimestampRef.current = Date.now();
 
         const summary = formatSyncResultSummary(res);
         const errorText =
           res.failed > 0 ? res.errors.slice(0, 2).join("；") : undefined;
 
-        if (res.ok) {
-          lastFingerprintRef.current = computeCalendarSyncFingerprint(
-            activeConfig,
-            events
-          );
-        }
+        onUpdateWorkspaceSilent((prev) => {
+          const mergedConfig: CalendarSyncConfig = {
+            ...getCalendarSyncConfig(prev),
+            ...(options?.overrideConfig ?? {}),
+            lastSyncAt: res.syncedAt,
+            lastSyncSummary: summary,
+            lastSyncError: errorText,
+          };
 
-        onUpdateWorkspaceSilent((prev) => ({
-          ...prev,
-          settings: {
-            ...prev.settings,
-            calendarSync: {
-              ...getCalendarSyncConfig(prev),
-              ...(options?.overrideConfig ?? {}),
-              lastSyncAt: res.syncedAt,
-              lastSyncSummary: summary,
-              lastSyncError: errorText,
+          let nextWs: WorkspaceData = {
+            ...prev,
+            settings: {
+              ...prev.settings,
+              calendarSync: mergedConfig,
             },
-          },
-        }));
+          };
 
+          if (res.pulledEvents && res.pulledEvents.length > 0) {
+            nextWs = applyPulledCalendarEvents(
+              nextWs,
+              res.pulledEvents,
+              mergedConfig
+            );
+          }
+
+          if (res.ok) {
+            lastFingerprintRef.current = computeCalendarSyncFingerprint(
+              mergedConfig,
+              collectCalendarSyncEvents(nextWs)
+            );
+          }
+
+          return nextWs;
+        });
+
+        const pulledTotal = res.pulledUpserted + res.pulledDeleted;
         if (!options?.silent) {
           if (res.ok) {
             onNotify(`日历同步完成：${summary}`);
@@ -126,6 +147,8 @@ export function useCalendarSync({
           }
         } else if (!res.ok && errorText) {
           onNotify(`后台日历同步失败：${errorText}`);
+        } else if (pulledTotal > 0) {
+          onNotify(`已从系统日历同步更新：${summary}`);
         }
 
         return res;
@@ -152,13 +175,12 @@ export function useCalendarSync({
     [onNotify, onUpdateWorkspaceSilent]
   );
 
-  // Debounced auto-sync when eligible events change
+  // 1. Debounced auto-push when local synced events change
   useEffect(() => {
     if (!loaded || !isTauriRuntime() || !configured || !config.autoSync) {
       return;
     }
 
-    // On initial app load, record initial fingerprint without spamming network unless user triggers sync
     if (lastFingerprintRef.current === null) {
       lastFingerprintRef.current = fingerprint;
       return;
@@ -174,6 +196,69 @@ export function useCalendarSync({
 
     return () => window.clearTimeout(timer);
   }, [loaded, configured, config.autoSync, fingerprint, runSync]);
+
+  // 2. Startup pull once shortly after launch when bidirectional sync is enabled
+  useEffect(() => {
+    if (
+      !loaded ||
+      !isTauriRuntime() ||
+      !configured ||
+      !config.autoSync ||
+      !config.bidirectional ||
+      initialStartupPullDoneRef.current
+    ) {
+      return;
+    }
+    initialStartupPullDoneRef.current = true;
+    const timer = window.setTimeout(() => {
+      void runSync({ silent: true });
+    }, 2000);
+    return () => window.clearTimeout(timer);
+  }, [loaded, configured, config.autoSync, config.bidirectional, runSync]);
+
+  // 3. Periodic background pull & window-focus pull for bidirectional sync
+  useEffect(() => {
+    if (
+      !loaded ||
+      !isTauriRuntime() ||
+      !configured ||
+      !config.autoSync ||
+      !config.bidirectional
+    ) {
+      return;
+    }
+
+    const onFocusOrVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      // Throttle focus pulls to at most once every 30s
+      if (Date.now() - lastPullTimestampRef.current < 30_000) return;
+      void runSync({ silent: true });
+    };
+
+    window.addEventListener("focus", onFocusOrVisible);
+    document.addEventListener("visibilitychange", onFocusOrVisible);
+
+    const intervalMins = config.pullIntervalMinutes ?? 3;
+    let intervalId: number | undefined;
+    if (intervalMins > 0) {
+      intervalId = window.setInterval(() => {
+        void runSync({ silent: true });
+      }, Math.max(1, intervalMins) * 60_000);
+    }
+
+    return () => {
+      window.removeEventListener("focus", onFocusOrVisible);
+      document.removeEventListener("visibilitychange", onFocusOrVisible);
+      if (intervalId !== undefined) window.clearInterval(intervalId);
+    };
+  }, [
+    loaded,
+    configured,
+    config.autoSync,
+    config.bidirectional,
+    config.pullIntervalMinutes,
+    runSync,
+  ]);
 
   return {
     calendarSyncConfig: config,

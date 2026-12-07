@@ -750,6 +750,80 @@ export const CalendarSyncSettingsPanel: React.FC<
         <label className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-surface/60 px-3 py-2 cursor-pointer">
           <div>
             <div className="text-xs font-medium text-foreground">
+              开启双向同步（iPhone / Mac / iCloud ⇄ ShibaPlan）
+            </div>
+            <div className="text-[11px] text-muted-foreground">
+              在 iPhone、Mac 或网页版「{calendarName || "ShibaPlan"}
+              」日历中新建、改期或删除的日程会自动同步回 ShibaPlan
+            </div>
+          </div>
+          <input
+            type="checkbox"
+            checked={savedConfig.bidirectional}
+            onChange={(e) =>
+              commitConfig(
+                buildDraftConfig({ bidirectional: e.target.checked })
+              )
+            }
+            className="h-4 w-4 accent-primary"
+          />
+        </label>
+
+        {savedConfig.bidirectional && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div className="space-y-1">
+              <label className="text-[11.5px] font-medium text-muted-foreground">
+                外部新建日程放入看板列
+              </label>
+              <CustomSelect
+                value={savedConfig.importColumnId || "__auto__"}
+                onChange={(v) =>
+                  commitConfig(
+                    buildDraftConfig({
+                      importColumnId: v === "__auto__" ? "" : v,
+                    })
+                  )
+                }
+                options={[
+                  { value: "__auto__", label: "自动（优先「日程」列或首列）" },
+                  ...workspace.columns.map((col) => ({
+                    value: col.id,
+                    label: col.title,
+                  })),
+                ]}
+                className="h-8 w-full rounded-lg px-2.5 text-xs"
+                ariaLabel="外部新建日程放入看板列"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[11.5px] font-medium text-muted-foreground">
+                后台自动拉取频率（切回窗口也会自动拉取）
+              </label>
+              <CustomSelect
+                value={String(savedConfig.pullIntervalMinutes)}
+                onChange={(v) =>
+                  commitConfig(
+                    buildDraftConfig({ pullIntervalMinutes: Number(v) })
+                  )
+                }
+                options={[
+                  { value: "0", label: "仅手动与切回窗口时" },
+                  { value: "1", label: "每 1 分钟" },
+                  { value: "3", label: "每 3 分钟（推荐）" },
+                  { value: "5", label: "每 5 分钟" },
+                  { value: "15", label: "每 15 分钟" },
+                ]}
+                className="h-8 w-full rounded-lg px-2.5 text-xs"
+                ariaLabel="后台自动拉取频率"
+              />
+            </div>
+          </div>
+        )}
+
+        <label className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-surface/60 px-3 py-2 cursor-pointer">
+          <div>
+            <div className="text-xs font-medium text-foreground">
               日程变动时自动后台同步
             </div>
             <div className="text-[11px] text-muted-foreground">

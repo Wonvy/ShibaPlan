@@ -1,12 +1,14 @@
 import {
   BoardColumn,
   CalendarSyncConfig,
+  COLUMN_COLORS,
+  EFFORT_MINUTES,
   MemoItem,
   ProjectItem,
   TaskItem,
   WorkspaceData,
 } from "../types";
-import { createDefaultCalendarSyncConfig, isTauriRuntime } from "./storage";
+import { createDefaultCalendarSyncConfig, isTauriRuntime, uid } from "./storage";
 
 export const DEFAULT_ICLOUD_CALDAV_URL = "https://caldav.icloud.com";
 
@@ -37,13 +39,28 @@ export interface CalendarSyncEventInput {
   sourceKind: "task" | "memo";
 }
 
+export interface PulledCalendarEvent {
+  uid: string;
+  action: "upsert" | "deleted";
+  summary: string;
+  description?: string | null;
+  dueDate: string;
+  startTime?: string | null;
+  durationMinutes?: number | null;
+  href: string;
+  etag?: string | null;
+}
+
 export interface CalDavSyncResult {
   ok: boolean;
   createdOrUpdated: number;
   deleted: number;
   unchanged: number;
+  pulledUpserted: number;
+  pulledDeleted: number;
   failed: number;
   errors: string[];
+  pulledEvents: PulledCalendarEvent[];
   syncedAt: string;
 }
 
@@ -129,7 +146,7 @@ export function buildTaskCalendarEvent(
   descLines.push("来自 ShibaPlan");
 
   return {
-    uid: `shibaplan-task-${task.id}`,
+    uid: task.externalCalendarUid || `shibaplan-task-${task.id}`,
     summary: `${prefix}${task.title}`,
     description: descLines.join("\n"),
     dueDate: task.dueDate,
@@ -389,6 +406,7 @@ export async function syncCalDavEvents(params: {
   calendarUrl: string;
   events: CalendarSyncEventInput[];
   forceFull?: boolean;
+  bidirectional?: boolean;
   customDataDir?: string;
 }): Promise<CalDavSyncResult> {
   if (!isTauriRuntime()) {
@@ -401,17 +419,168 @@ export async function syncCalDavEvents(params: {
     calendarUrl: params.calendarUrl,
     events: params.events,
     forceFull: Boolean(params.forceFull),
+    bidirectional: params.bidirectional ?? true,
     customDir: params.customDataDir?.trim() || null,
   });
 }
 
+function cleanPulledDescription(raw?: string | null): string | undefined {
+  if (!raw) return undefined;
+  const lines = raw
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .filter(
+      (line) =>
+        line.trim() !== "来自 ShibaPlan" &&
+        line.trim() !== "来自 ShibaPlan 到期备忘" &&
+        !line.trim().startsWith("项目：") &&
+        !line.trim().startsWith("分组：")
+    );
+  const joined = lines.join("\n").trim();
+  return joined || undefined;
+}
+
+function resolveImportColumn(
+  workspace: WorkspaceData,
+  config: CalendarSyncConfig
+): { columnId: string; columns: BoardColumn[] } {
+  if (
+    config.importColumnId &&
+    workspace.columns.some((c) => c.id === config.importColumnId)
+  ) {
+    return { columnId: config.importColumnId, columns: workspace.columns };
+  }
+  const scheduleCol = workspace.columns.find((c) => c.kind === "schedule");
+  if (scheduleCol) {
+    return { columnId: scheduleCol.id, columns: workspace.columns };
+  }
+  if (workspace.columns.length > 0) {
+    return { columnId: workspace.columns[0].id, columns: workspace.columns };
+  }
+  const autoCol: BoardColumn = {
+    id: uid("col"),
+    title: "日程",
+    color: COLUMN_COLORS[0],
+    kind: "schedule",
+  };
+  return { columnId: autoCol.id, columns: [autoCol] };
+}
+
+export function applyPulledCalendarEvents(
+  workspace: WorkspaceData,
+  pulledEvents: PulledCalendarEvent[],
+  config: CalendarSyncConfig
+): WorkspaceData {
+  if (!pulledEvents || pulledEvents.length === 0) return workspace;
+
+  let nextColumns = workspace.columns;
+  let nextTasks = [...workspace.tasks];
+  let nextMemos = [...(workspace.memos ?? [])];
+  let changed = false;
+
+  for (const ev of pulledEvents) {
+    const taskIdx = nextTasks.findIndex(
+      (t) =>
+        t.externalCalendarUid === ev.uid || `shibaplan-task-${t.id}` === ev.uid
+    );
+    const memoIdx =
+      taskIdx === -1
+        ? nextMemos.findIndex((m) => `shibaplan-memo-${m.id}` === ev.uid)
+        : -1;
+
+    if (ev.action === "deleted") {
+      if (taskIdx !== -1) {
+        const target = nextTasks[taskIdx];
+        if (target.externalCalendarUid) {
+          // Imported from external calendar -> remove when deleted externally
+          nextTasks.splice(taskIdx, 1);
+        } else {
+          // Created in ShibaPlan -> safely unlink from calendar without deleting task
+          nextTasks[taskIdx] = { ...target, syncToCalendar: false };
+        }
+        changed = true;
+      } else if (memoIdx !== -1) {
+        nextMemos[memoIdx] = { ...nextMemos[memoIdx], syncToCalendar: false };
+        changed = true;
+      }
+      continue;
+    }
+
+    // action === "upsert"
+    const cleanTitle = ev.summary.replace(/^✓\s*/, "").trim() || "无标题日程";
+    const cleanNotes = cleanPulledDescription(ev.description);
+
+    if (taskIdx !== -1) {
+      const target = nextTasks[taskIdx];
+      nextTasks[taskIdx] = {
+        ...target,
+        title: cleanTitle,
+        dueDate: ev.dueDate,
+        startTime: ev.startTime || undefined,
+        estimatedMinutes:
+          typeof ev.durationMinutes === "number" && ev.durationMinutes > 0
+            ? ev.durationMinutes
+            : target.estimatedMinutes,
+        notes: cleanNotes !== undefined ? cleanNotes : target.notes,
+        syncToCalendar: true,
+      };
+      changed = true;
+    } else if (memoIdx !== -1) {
+      nextMemos[memoIdx] = {
+        ...nextMemos[memoIdx],
+        expiresAt: ev.dueDate,
+        updatedAt: new Date().toISOString(),
+      };
+      changed = true;
+    } else {
+      // Brand new event created on iPhone / Mac / iCloud Web
+      const resolved = resolveImportColumn(
+        { ...workspace, columns: nextColumns },
+        config
+      );
+      nextColumns = resolved.columns;
+      const newTask: TaskItem = {
+        id: uid("task"),
+        title: cleanTitle,
+        notes: cleanNotes,
+        columnId: resolved.columnId,
+        importance: 2,
+        effort: "S",
+        estimatedMinutes:
+          typeof ev.durationMinutes === "number" && ev.durationMinutes > 0
+            ? ev.durationMinutes
+            : EFFORT_MINUTES.S,
+        actualMinutes: 0,
+        status: "todo",
+        dueDate: ev.dueDate,
+        startTime: ev.startTime || undefined,
+        syncToCalendar: true,
+        externalCalendarUid: ev.uid,
+        createdAt: new Date().toISOString(),
+      };
+      nextTasks = [newTask, ...nextTasks];
+      changed = true;
+    }
+  }
+
+  if (!changed) return workspace;
+  return {
+    ...workspace,
+    columns: nextColumns,
+    tasks: nextTasks,
+    memos: nextMemos,
+  };
+}
+
 export function formatSyncResultSummary(res: CalDavSyncResult): string {
   const parts: string[] = [];
-  if (res.createdOrUpdated > 0) parts.push(`更新 ${res.createdOrUpdated}`);
+  if (res.createdOrUpdated > 0) parts.push(`推送 ${res.createdOrUpdated}`);
+  if (res.pulledUpserted > 0) parts.push(`拉取 ${res.pulledUpserted}`);
   if (res.deleted > 0) parts.push(`移除 ${res.deleted}`);
+  if (res.pulledDeleted > 0) parts.push(`远端删 ${res.pulledDeleted}`);
   if (res.unchanged > 0) parts.push(`无变化 ${res.unchanged}`);
   if (res.failed > 0) parts.push(`失败 ${res.failed}`);
-  return parts.length > 0 ? parts.join(" · ") : "已同步（无待同步日程）";
+  return parts.length > 0 ? parts.join(" · ") : "已同步（无变化）";
 }
 
 export async function exportEventsToIcs(params: {

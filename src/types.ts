@@ -67,6 +67,7 @@ export interface TaskItem {
   dueDate?: string; // YYYY-MM-DD
   startTime?: string; // HH:mm
   syncToCalendar?: boolean; // true=force sync, false=force exclude, undefined=follow rule
+  externalCalendarUid?: string; // CalDAV UID when imported from external calendar (iCloud/etc.)
   imagePreview?: string;
   imagePath?: string;
   folderPath?: string;
@@ -399,6 +400,9 @@ export interface CalendarSyncConfig {
   calendarUrl: string;
   calendarName: string;
   autoSync: boolean;
+  bidirectional: boolean; // Pull new/edited/deleted events from CalDAV back into ShibaPlan
+  importColumnId: string; // Target column for events created externally on iCloud/iPhone
+  pullIntervalMinutes: number; // Periodic background pull interval (0 = manual/focus only)
   reminderMinutes: number; // -1 = disabled, 0 = at time, >0 = minutes before
   allDayReminderHour: number; // -1 = disabled, 0..23 = hour on the day
   completedBehavior: CalendarSyncCompletedBehavior;

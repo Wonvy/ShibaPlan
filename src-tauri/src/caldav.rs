@@ -55,20 +55,39 @@ pub struct CalendarSyncEventInput {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
+pub struct PulledCalendarEvent {
+    pub uid: String,
+    pub action: String, // "upsert" | "deleted"
+    pub summary: String,
+    pub description: Option<String>,
+    pub due_date: String, // YYYY-MM-DD
+    pub start_time: Option<String>, // HH:mm
+    pub duration_minutes: Option<i64>,
+    pub href: String,
+    pub etag: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
 pub struct CalDavSyncResult {
     pub ok: bool,
     pub created_or_updated: usize,
     pub deleted: usize,
     pub unchanged: usize,
+    pub pulled_upserted: usize,
+    pub pulled_deleted: usize,
     pub failed: usize,
     pub errors: Vec<String>,
+    pub pulled_events: Vec<PulledCalendarEvent>,
     pub synced_at: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, Default)]
+#[derive(Debug, Serialize, Deserialize, Default, Clone)]
 struct SyncedEventRecord {
     hash: String,
     href: String,
+    #[serde(default)]
+    etag: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -1096,12 +1115,329 @@ fn save_sync_state(custom_dir: Option<String>, state: &CalendarSyncStateFile) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// RFC 5545 .ics VEVENT Parser & CalDAV REPORT Pull (Bidirectional Sync)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct RemoteCalendarEvent {
+    uid: String,
+    summary: String,
+    description: Option<String>,
+    due_date: String,
+    start_time: Option<String>,
+    duration_minutes: Option<i64>,
+    href: String,
+    etag: Option<String>,
+    cancelled: bool,
+}
+
+fn unfold_ics_lines(ics: &str) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for raw in ics.replace("\r\n", "\n").split('\n') {
+        let line = raw.trim_end_matches('\r');
+        if (line.starts_with(' ') || line.starts_with('\t')) && !lines.is_empty() {
+            if let Some(last) = lines.last_mut() {
+                last.push_str(&line[1..]);
+            }
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    lines
+}
+
+fn unescape_ics_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') | Some('N') => out.push('\n'),
+                Some(',') => out.push(','),
+                Some(';') => out.push(';'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn parse_ics_dt_value(params: &str, value: &str) -> Option<(String, Option<String>, Option<i64>)> {
+    let val = value.trim();
+    let params_upper = params.to_ascii_uppercase();
+
+    // All-day date: YYYYMMDD
+    if params_upper.contains("VALUE=DATE") && !params_upper.contains("DATE-TIME")
+        || (val.len() == 8 && val.chars().all(|c| c.is_ascii_digit()))
+    {
+        if val.len() >= 8 {
+            let date = NaiveDate::parse_from_str(&val[..8], "%Y%m%d").ok()?;
+            return Some((date.format("%Y-%m-%d").to_string(), None, None));
+        }
+        return None;
+    }
+
+    // UTC date-time: YYYYMMDDTHHMMSSZ
+    if val.ends_with('Z') || val.ends_with('z') {
+        let core = &val[..val.len() - 1];
+        let naive = NaiveDateTime::parse_from_str(core, "%Y%m%dT%H%M%S")
+            .or_else(|_| NaiveDateTime::parse_from_str(core, "%Y%m%dT%H%M"))
+            .ok()?;
+        let utc_dt = Utc.from_utc_datetime(&naive);
+        let local_dt = utc_dt.with_timezone(&Local);
+        return Some((
+            local_dt.format("%Y-%m-%d").to_string(),
+            Some(local_dt.format("%H:%M").to_string()),
+            Some(utc_dt.timestamp()),
+        ));
+    }
+
+    // Local or TZID date-time: YYYYMMDDTHHMMSS
+    let naive = NaiveDateTime::parse_from_str(val, "%Y%m%dT%H%M%S")
+        .or_else(|_| NaiveDateTime::parse_from_str(val, "%Y%m%dT%H%M"))
+        .ok()?;
+    if params_upper.contains("TZID=UTC") || params_upper.contains("TZID=ETC/GMT") {
+        let utc_dt = Utc.from_utc_datetime(&naive);
+        let local_dt = utc_dt.with_timezone(&Local);
+        return Some((
+            local_dt.format("%Y-%m-%d").to_string(),
+            Some(local_dt.format("%H:%M").to_string()),
+            Some(utc_dt.timestamp()),
+        ));
+    }
+
+    let ts = Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .or_else(|| Local.from_local_datetime(&naive).latest())
+        .map(|dt| dt.timestamp());
+    Some((
+        naive.date().format("%Y-%m-%d").to_string(),
+        Some(naive.time().format("%H:%M").to_string()),
+        ts,
+    ))
+}
+
+fn parse_ics_vevent(ics: &str, href: String, etag: Option<String>) -> Option<RemoteCalendarEvent> {
+    let lines = unfold_ics_lines(ics);
+    let mut in_vevent = false;
+    let mut nested_depth = 0usize;
+
+    let mut uid: Option<String> = None;
+    let mut summary: Option<String> = None;
+    let mut description: Option<String> = None;
+    let mut dtstart: Option<(String, Option<String>, Option<i64>)> = None;
+    let mut dtend_ts: Option<i64> = None;
+    let mut cancelled = false;
+
+    for line in lines {
+        let upper = line.trim().to_ascii_uppercase();
+        if upper == "BEGIN:VEVENT" {
+            if !in_vevent {
+                in_vevent = true;
+                continue;
+            }
+        }
+        if !in_vevent {
+            continue;
+        }
+        if upper == "END:VEVENT" && nested_depth == 0 {
+            break;
+        }
+        if upper.starts_with("BEGIN:") {
+            nested_depth += 1;
+            continue;
+        }
+        if upper.starts_with("END:") {
+            nested_depth = nested_depth.saturating_sub(1);
+            continue;
+        }
+        // Ignore properties inside nested components (e.g., VALARM)
+        if nested_depth > 0 {
+            continue;
+        }
+
+        let Some((lhs, rhs)) = line.split_once(':') else {
+            continue;
+        };
+        let (prop_name, params) = match lhs.split_once(';') {
+            Some((n, p)) => (n.trim().to_ascii_uppercase(), p),
+            None => (lhs.trim().to_ascii_uppercase(), ""),
+        };
+
+        match prop_name.as_str() {
+            "UID" => {
+                let v = unescape_ics_text(rhs.trim());
+                if !v.is_empty() {
+                    uid = Some(v);
+                }
+            }
+            "SUMMARY" => {
+                summary = Some(unescape_ics_text(rhs.trim()));
+            }
+            "DESCRIPTION" => {
+                let v = unescape_ics_text(rhs.trim());
+                if !v.is_empty() {
+                    description = Some(v);
+                }
+            }
+            "DTSTART" => {
+                dtstart = parse_ics_dt_value(params, rhs);
+            }
+            "DTEND" => {
+                if let Some((_, _, ts)) = parse_ics_dt_value(params, rhs) {
+                    dtend_ts = ts;
+                }
+            }
+            "STATUS" => {
+                if rhs.trim().eq_ignore_ascii_case("CANCELLED") {
+                    cancelled = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let uid = uid?;
+    let (due_date, start_time, start_ts) = dtstart?;
+    let duration_minutes = match (start_ts, dtend_ts, &start_time) {
+        (Some(s), Some(e), Some(_)) if e > s => Some(((e - s) / 60).clamp(15, 24 * 60)),
+        _ => None,
+    };
+
+    Some(RemoteCalendarEvent {
+        uid,
+        summary: summary.unwrap_or_else(|| "无标题日程".to_string()),
+        description,
+        due_date,
+        start_time,
+        duration_minutes,
+        href,
+        etag,
+        cancelled,
+    })
+}
+
+fn normalize_etag(raw: Option<String>) -> Option<String> {
+    let s = raw?.trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn parse_remote_events_from_report(xml: &str, base_url: &str) -> HashMap<String, RemoteCalendarEvent> {
+    let mut map = HashMap::new();
+    for resp in extract_xml_elements(xml, "response") {
+        let Some(href_raw) = extract_first_text(&resp, "href") else {
+            continue;
+        };
+        let href = resolve_url(base_url, &href_raw);
+        let etag = normalize_etag(extract_first_text(&resp, "getetag"));
+        let Some(ics_data) = extract_first_text(&resp, "calendar-data") else {
+            continue;
+        };
+        if let Some(ev) = parse_ics_vevent(&ics_data, href, etag) {
+            if !ev.cancelled {
+                map.insert(ev.uid.clone(), ev);
+            }
+        }
+    }
+    map
+}
+
+fn fetch_remote_calendar_events(
+    username: &str,
+    password: &str,
+    calendar_url: &str,
+) -> Result<HashMap<String, RemoteCalendarEvent>, String> {
+    let query_url = if calendar_url.ends_with('/') {
+        calendar_url.to_string()
+    } else {
+        format!("{}/", calendar_url)
+    };
+
+    let report_body = r#"<?xml version="1.0" encoding="utf-8" ?>
+<C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:prop>
+    <D:getetag/>
+    <C:calendar-data/>
+  </D:prop>
+  <C:filter>
+    <C:comp-filter name="VCALENDAR">
+      <C:comp-filter name="VEVENT"/>
+    </C:comp-filter>
+  </C:filter>
+</C:calendar-query>"#;
+
+    let resp = caldav_http_request(
+        "REPORT",
+        &query_url,
+        username,
+        password,
+        &[
+            ("Depth", "1"),
+            ("Content-Type", "application/xml; charset=utf-8"),
+        ],
+        Some(report_body),
+    )?;
+
+    if resp.status != 207 && !(200..300).contains(&resp.status) {
+        return Err(format_auth_error(resp.status, "拉取远端日历", &resp.body));
+    }
+
+    Ok(parse_remote_events_from_report(&resp.body, &resp.final_url))
+}
+
+fn remote_event_differs_from_local(
+    remote: &RemoteCalendarEvent,
+    local: &CalendarSyncEventInput,
+) -> bool {
+    if remote.summary.trim() != local.summary.trim() {
+        return true;
+    }
+    if remote.due_date != local.due_date {
+        return true;
+    }
+    let local_st = local
+        .start_time
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let remote_st = remote
+        .start_time
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if local_st != remote_st {
+        return true;
+    }
+    if local_st.is_some() {
+        let local_dur = local.duration_minutes.unwrap_or(60);
+        let remote_dur = remote.duration_minutes.unwrap_or(60);
+        if (local_dur - remote_dur).abs() >= 1 {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn sync_events_impl(
     username: &str,
     password: &str,
     calendar_url: &str,
     events: Vec<CalendarSyncEventInput>,
     force_full: bool,
+    bidirectional: bool,
     custom_dir: Option<String>,
 ) -> Result<CalDavSyncResult, String> {
     let cal_url_clean = calendar_url.trim().trim_end_matches('/').to_string();
@@ -1121,10 +1457,26 @@ pub fn sync_events_impl(
     let mut created_or_updated = 0usize;
     let mut deleted = 0usize;
     let mut unchanged = 0usize;
+    let mut pulled_upserted = 0usize;
+    let mut pulled_deleted = 0usize;
     let mut failed = 0usize;
     let mut errors: Vec<String> = Vec::new();
+    let mut pulled_events: Vec<PulledCalendarEvent> = Vec::new();
 
-    // 1. PUT new or modified events
+    // Optional Phase 0: Fetch remote events for 3-way bidirectional sync
+    let mut remote_map: Option<HashMap<String, RemoteCalendarEvent>> = if bidirectional {
+        match fetch_remote_calendar_events(username, password, &cal_url_clean) {
+            Ok(map) => Some(map),
+            Err(e) => {
+                // Report pull error cleanly without wiping local or remote data
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
+
+    // 1. Reconcile local desired events against state & remote
     for ev in &events {
         desired_uids.insert(ev.uid.clone());
         let (stable_body, full_ics) = match build_single_event_ics(ev, &dtstamp) {
@@ -1135,10 +1487,141 @@ pub fn sync_events_impl(
                 continue;
             }
         };
-        let hash = fnv1a_hex(&stable_body);
-        if !force_full {
-            if let Some(prev) = cal_map.get(&ev.uid) {
-                if prev.hash == hash {
+        let local_hash = fnv1a_hex(&stable_body);
+        let prev = cal_map.get(&ev.uid).cloned();
+        let remote_opt = remote_map.as_mut().and_then(|m| m.remove(&ev.uid));
+
+        if bidirectional {
+            match remote_opt {
+                Some(remote) => {
+                    let local_changed = force_full
+                        || prev
+                            .as_ref()
+                            .map(|p| p.hash != local_hash)
+                            .unwrap_or(true);
+                    let remote_changed = prev
+                        .as_ref()
+                        .and_then(|p| p.etag.as_deref())
+                        .zip(remote.etag.as_deref())
+                        .map(|(old_e, new_e)| old_e != new_e)
+                        .unwrap_or_else(|| {
+                            prev.is_some() && remote_event_differs_from_local(&remote, ev)
+                        });
+
+                    if local_changed {
+                        let target_href = remote.href.clone();
+                        match caldav_http_request(
+                            "PUT",
+                            &target_href,
+                            username,
+                            password,
+                            &[("Content-Type", "text/calendar; charset=utf-8")],
+                            Some(&full_ics),
+                        ) {
+                            Ok(resp) if (200..300).contains(&resp.status) => {
+                                let new_etag = normalize_etag(resp.headers.get("etag").cloned())
+                                    .or(remote.etag);
+                                cal_map.insert(
+                                    ev.uid.clone(),
+                                    SyncedEventRecord {
+                                        hash: local_hash,
+                                        href: target_href,
+                                        etag: new_etag,
+                                    },
+                                );
+                                created_or_updated += 1;
+                            }
+                            Ok(resp) => {
+                                let err_msg = format_auth_error(
+                                    resp.status,
+                                    &format!("同步「{}」", ev.summary),
+                                    &resp.body,
+                                );
+                                failed += 1;
+                                errors.push(err_msg);
+                                if resp.status == 401 || resp.status == 403 {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                failed += 1;
+                                errors.push(format!("同步「{}」失败: {}", ev.summary, e));
+                                if errors.len() >= 3 {
+                                    break;
+                                }
+                            }
+                        }
+                    } else if remote_changed && remote_event_differs_from_local(&remote, ev) {
+                        // Remote was edited on iPhone/Mac/Web while local stayed unchanged -> pull into ShibaPlan
+                        let updated_local = CalendarSyncEventInput {
+                            summary: remote.summary.clone(),
+                            description: remote.description.clone().or_else(|| ev.description.clone()),
+                            due_date: remote.due_date.clone(),
+                            start_time: remote.start_time.clone(),
+                            duration_minutes: remote.duration_minutes.or(ev.duration_minutes),
+                            ..ev.clone()
+                        };
+                        let updated_hash = build_single_event_ics(&updated_local, &dtstamp)
+                            .map(|(s, _)| fnv1a_hex(&s))
+                            .unwrap_or(local_hash);
+                        cal_map.insert(
+                            ev.uid.clone(),
+                            SyncedEventRecord {
+                                hash: updated_hash,
+                                href: remote.href.clone(),
+                                etag: remote.etag.clone(),
+                            },
+                        );
+                        pulled_events.push(PulledCalendarEvent {
+                            uid: remote.uid,
+                            action: "upsert".to_string(),
+                            summary: remote.summary,
+                            description: remote.description,
+                            due_date: remote.due_date,
+                            start_time: remote.start_time,
+                            duration_minutes: remote.duration_minutes,
+                            href: remote.href,
+                            etag: remote.etag,
+                        });
+                        pulled_upserted += 1;
+                    } else {
+                        // Keep latest href/etag cached
+                        cal_map.insert(
+                            ev.uid.clone(),
+                            SyncedEventRecord {
+                                hash: local_hash,
+                                href: remote.href,
+                                etag: remote.etag,
+                            },
+                        );
+                        unchanged += 1;
+                    }
+                    continue;
+                }
+                None => {
+                    // Missing on remote: if it was previously synced and not force_full, user deleted it on iPhone/Mac/Web!
+                    if prev.is_some() && !force_full {
+                        cal_map.remove(&ev.uid);
+                        pulled_events.push(PulledCalendarEvent {
+                            uid: ev.uid.clone(),
+                            action: "deleted".to_string(),
+                            summary: ev.summary.clone(),
+                            description: None,
+                            due_date: ev.due_date.clone(),
+                            start_time: ev.start_time.clone(),
+                            duration_minutes: ev.duration_minutes,
+                            href: prev.unwrap().href,
+                            etag: None,
+                        });
+                        pulled_deleted += 1;
+                        continue;
+                    }
+                    // Otherwise fall through to PUT as a new local event
+                }
+            }
+        } else if !force_full {
+            if let Some(ref p) = prev {
+                if p.hash == local_hash {
                     unchanged += 1;
                     continue;
                 }
@@ -1146,7 +1629,11 @@ pub fn sync_events_impl(
         }
 
         let safe_name = sanitize_uid_for_filename(&ev.uid);
-        let event_href = format!("{}/{}.ics", cal_url_clean, safe_name);
+        let event_href = prev
+            .as_ref()
+            .map(|p| p.href.clone())
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| format!("{}/{}.ics", cal_url_clean, safe_name));
 
         match caldav_http_request(
             "PUT",
@@ -1157,20 +1644,22 @@ pub fn sync_events_impl(
             Some(&full_ics),
         ) {
             Ok(resp) if (200..300).contains(&resp.status) => {
+                let new_etag = normalize_etag(resp.headers.get("etag").cloned());
                 cal_map.insert(
                     ev.uid.clone(),
                     SyncedEventRecord {
-                        hash,
+                        hash: local_hash,
                         href: event_href,
+                        etag: new_etag,
                     },
                 );
                 created_or_updated += 1;
             }
             Ok(resp) => {
-                let err_msg = format_auth_error(resp.status, &format!("同步「{}」", ev.summary), &resp.body);
+                let err_msg =
+                    format_auth_error(resp.status, &format!("同步「{}」", ev.summary), &resp.body);
                 failed += 1;
                 errors.push(err_msg);
-                // If auth failed (401/403), abort remaining requests immediately
                 if resp.status == 401 || resp.status == 403 {
                     break;
                 }
@@ -1185,9 +1674,11 @@ pub fn sync_events_impl(
         }
     }
 
-    // 2. DELETE events previously synced by ShibaPlan that are no longer selected
-    // Skip deletion if we aborted early due to auth/network failure
-    let auth_or_net_aborted = failed > 0 && errors.iter().any(|e| e.contains("401") || e.contains("403") || e.contains("网络请求失败"));
+    // 2. DELETE events previously synced by ShibaPlan that are no longer selected locally
+    let auth_or_net_aborted = failed > 0
+        && errors
+            .iter()
+            .any(|e| e.contains("401") || e.contains("403") || e.contains("网络请求失败"));
     if !auth_or_net_aborted {
         let stale_entries: Vec<(String, String)> = cal_map
             .iter()
@@ -1196,8 +1687,18 @@ pub fn sync_events_impl(
             .collect();
 
         for (uid, href) in stale_entries {
-            match caldav_http_request("DELETE", &href, username, password, &[], None) {
-                Ok(resp) if (200..300).contains(&resp.status) || resp.status == 404 || resp.status == 410 => {
+            // Remove from remote_map so Step 3 doesn't treat it as a brand-new remote event
+            let remote_href = remote_map
+                .as_mut()
+                .and_then(|m| m.remove(&uid))
+                .map(|r| r.href)
+                .unwrap_or(href);
+            match caldav_http_request("DELETE", &remote_href, username, password, &[], None) {
+                Ok(resp)
+                    if (200..300).contains(&resp.status)
+                        || resp.status == 404
+                        || resp.status == 410 =>
+                {
                     cal_map.remove(&uid);
                     deleted += 1;
                 }
@@ -1216,6 +1717,50 @@ pub fn sync_events_impl(
         }
     }
 
+    // 3. Import brand-new remote events (created on iPhone / Mac / iCloud Web)
+    if let Some(remaining_remote) = remote_map {
+        if !auth_or_net_aborted {
+            for (uid, remote) in remaining_remote {
+                let synthetic = CalendarSyncEventInput {
+                    uid: uid.clone(),
+                    summary: remote.summary.clone(),
+                    description: remote.description.clone(),
+                    due_date: remote.due_date.clone(),
+                    start_time: remote.start_time.clone(),
+                    duration_minutes: remote.duration_minutes,
+                    reminder_minutes: None,
+                    all_day_reminder_hour: None,
+                    category: None,
+                    completed: false,
+                    source_kind: "task".to_string(),
+                };
+                let hash = build_single_event_ics(&synthetic, &dtstamp)
+                    .map(|(s, _)| fnv1a_hex(&s))
+                    .unwrap_or_default();
+                cal_map.insert(
+                    uid.clone(),
+                    SyncedEventRecord {
+                        hash,
+                        href: remote.href.clone(),
+                        etag: remote.etag.clone(),
+                    },
+                );
+                pulled_events.push(PulledCalendarEvent {
+                    uid,
+                    action: "upsert".to_string(),
+                    summary: remote.summary,
+                    description: remote.description,
+                    due_date: remote.due_date,
+                    start_time: remote.start_time,
+                    duration_minutes: remote.duration_minutes,
+                    href: remote.href,
+                    etag: remote.etag,
+                });
+                pulled_upserted += 1;
+            }
+        }
+    }
+
     save_sync_state(custom_dir.clone(), &state);
 
     let synced_at = Local::now().to_rfc3339();
@@ -1224,8 +1769,8 @@ pub fn sync_events_impl(
             "WARN",
             "caldav",
             &format!(
-                "日历同步部分失败: 更新 {}, 删除 {}, 跳过 {}, 失败 {}",
-                created_or_updated, deleted, unchanged, failed
+                "日历同步部分失败: 推送 {}, 删除 {}, 拉取 {}, 远端删 {}, 跳过 {}, 失败 {}",
+                created_or_updated, deleted, pulled_upserted, pulled_deleted, unchanged, failed
             ),
             Some(&errors.join("\n")),
             custom_dir,
@@ -1237,8 +1782,11 @@ pub fn sync_events_impl(
         created_or_updated,
         deleted,
         unchanged,
+        pulled_upserted,
+        pulled_deleted,
         failed,
         errors,
+        pulled_events,
         synced_at,
     })
 }
@@ -1344,6 +1892,7 @@ pub async fn caldav_sync_events(
     calendar_url: String,
     events: Vec<CalendarSyncEventInput>,
     force_full: Option<bool>,
+    bidirectional: Option<bool>,
     custom_dir: Option<String>,
 ) -> Result<CalDavSyncResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -1353,6 +1902,7 @@ pub async fn caldav_sync_events(
             &calendar_url,
             events,
             force_full.unwrap_or(false),
+            bidirectional.unwrap_or(true),
             custom_dir,
         )
     })
@@ -1496,5 +2046,71 @@ mod tests {
             "https://caldav.icloud.com/",
             "https://evil.example.com/steal"
         ));
+    }
+
+    #[test]
+    fn parses_icloud_report_vevent_and_ignores_valarm_description() {
+        let report_xml = r#"<?xml version='1.0' encoding='UTF-8'?>
+<multistatus xmlns='DAV:'>
+  <response>
+    <href>/123456/calendars/shibaplan-1/ABC-123.ics</href>
+    <propstat>
+      <prop>
+        <getetag>"etag-999"</getetag>
+        <calendar-data xmlns='urn:ietf:params:xml:ns:caldav'>BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:ABC-123
+SUMMARY:产品评审\, 重要
+DESCRIPTION:讨论双向同步\n第二行
+DTSTART;TZID=Asia/Shanghai:20261208T153000
+DTEND;TZID=Asia/Shanghai:20261208T170000
+BEGIN:VALARM
+ACTION:DISPLAY
+TRIGGER:-PT15M
+DESCRIPTION:Alarm should not overwrite event description
+END:VALARM
+END:VEVENT
+END:VCALENDAR</calendar-data>
+      </prop>
+    </propstat>
+  </response>
+  <response>
+    <href>/123456/calendars/shibaplan-1/ALLDAY-1.ics</href>
+    <propstat>
+      <prop>
+        <getetag>"etag-allday"</getetag>
+        <calendar-data xmlns='urn:ietf:params:xml:ns:caldav'>BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:ALLDAY-1
+SUMMARY:全天测试
+DTSTART;VALUE=DATE:20261209
+DTEND;VALUE=DATE:20261210
+END:VEVENT
+END:VCALENDAR</calendar-data>
+      </prop>
+    </propstat>
+  </response>
+</multistatus>"#;
+
+        let map = parse_remote_events_from_report(
+            report_xml,
+            "https://p110-caldav.icloud.com/123456/calendars/shibaplan-1/",
+        );
+        assert_eq!(map.len(), 2);
+
+        let ev = map.get("ABC-123").unwrap();
+        assert_eq!(ev.summary, "产品评审, 重要");
+        assert_eq!(ev.description.as_deref(), Some("讨论双向同步\n第二行"));
+        assert_eq!(ev.due_date, "2026-12-08");
+        assert_eq!(ev.start_time.as_deref(), Some("15:30"));
+        assert_eq!(ev.duration_minutes, Some(90));
+        assert_eq!(ev.etag.as_deref(), Some("\"etag-999\""));
+
+        let allday = map.get("ALLDAY-1").unwrap();
+        assert_eq!(allday.summary, "全天测试");
+        assert_eq!(allday.due_date, "2026-12-09");
+        assert_eq!(allday.start_time, None);
     }
 }
