@@ -9,6 +9,26 @@ export interface ResolvedDropItem {
   cachedFiles?: FolderEntry[];
 }
 
+export interface DropResolveProgress {
+  completed: number;
+  total: number;
+  percent: number;
+  stage: "resolving" | "reading" | "done";
+  currentName?: string;
+}
+
+export interface DropResolveCallbacks {
+  onProgress?: (progress: DropResolveProgress) => void;
+  onItemResolved?: (index: number, item: ResolvedDropItem) => void;
+}
+
+export interface StartedDropResolution {
+  /** Immediately available snapshot extracted synchronously on drop (before any await). */
+  immediateItems: ResolvedDropItem[];
+  /** Resolves to final items with real OS paths, image previews, or fallback entries. */
+  promise: Promise<ResolvedDropItem[]>;
+}
+
 export type TextSegment =
   | { kind: "text"; text: string }
   | { kind: "folder"; path: string; name: string };
@@ -188,12 +208,16 @@ export function isOsFileDrag(dt: DataTransfer | null): boolean {
 }
 
 /**
- * Resolves dropped OS files/folders from an HTML5 DataTransfer.
+ * Starts resolving dropped OS files/folders from an HTML5 DataTransfer.
  * Must be invoked synchronously inside the `onDrop` event handler before any `await`.
+ *
+ * Returns `immediateItems` synchronously so callers can render dropped folders/files
+ * right away, while `promise` resolves real OS paths / previews and emits progress updates.
  */
-export function resolveDroppedOsItems(
-  dt: DataTransfer
-): Promise<ResolvedDropItem[]> {
+export function startResolveDroppedOsItems(
+  dt: DataTransfer,
+  callbacks?: DropResolveCallbacks
+): StartedDropResolution {
   // Snapshot synchronously before the browser clears DataTransfer after drop
   const fileList = Array.from(dt.files || []);
   const entries: FileSystemEntry[] = [];
@@ -214,7 +238,56 @@ export function resolveDroppedOsItems(
     }
   }
 
-  return (async () => {
+  // Build immediate synchronous preview items so the UI can display folders/files at 0ms
+  const immediateItems: ResolvedDropItem[] = [];
+  if (entries.length > 0) {
+    for (const entry of entries) {
+      immediateItems.push({
+        name: entry.name || "未命名文件夹",
+        path: entry.fullPath || entry.name,
+        is_dir: entry.isDirectory,
+      });
+    }
+  } else if (fileList.length > 0) {
+    for (const f of fileList) {
+      // Heuristic when webkitGetAsEntry is unavailable: folders typically have empty MIME type and size 0
+      const likelyDir = f.type === "" && f.size === 0 && !/\.[^./\\]+$/.test(f.name);
+      immediateItems.push({
+        name: f.name || "未命名文件",
+        path: f.name,
+        is_dir: likelyDir,
+      });
+    }
+  }
+
+  const total = Math.max(
+    immediateItems.length,
+    entries.length,
+    fileList.length,
+    handlePromises.length
+  );
+
+  const emitProgress = (
+    completed: number,
+    percent: number,
+    stage: DropResolveProgress["stage"],
+    currentName?: string
+  ) => {
+    if (!callbacks?.onProgress || total === 0) return;
+    callbacks.onProgress({
+      completed,
+      total,
+      percent: Math.max(0, Math.min(100, Math.round(percent))),
+      stage,
+      currentName,
+    });
+  };
+
+  const promise = (async (): Promise<ResolvedDropItem[]> => {
+    if (total === 0) return [];
+
+    emitProgress(0, 15, "resolving", immediateItems[0]?.name);
+
     let nativeItems: PathInfo[] | null = null;
 
     if (isTauriRuntime()) {
@@ -226,31 +299,48 @@ export function resolveDroppedOsItems(
         const handles = (await Promise.all(handlePromises)).filter(
           (h): h is FileSystemHandle => Boolean(h)
         );
+        emitProgress(0, 35, "resolving", immediateItems[0]?.name);
         if (handles.length > 0) {
           nativeItems = await resolveObjectsViaWebView2(handles);
         }
       }
       // Fallback to File objects -> ICoreWebView2File
       if ((!nativeItems || nativeItems.length === 0) && fileList.length > 0) {
+        emitProgress(0, 45, "resolving", immediateItems[0]?.name);
         nativeItems = await resolveObjectsViaWebView2(fileList);
       }
     }
 
     if (nativeItems && nativeItems.length > 0) {
       const resolved: ResolvedDropItem[] = [];
-      for (let i = 0; i < nativeItems.length; i++) {
+      const count = nativeItems.length;
+      for (let i = 0; i < count; i++) {
         const info = nativeItems[i];
         const rawFile = fileList[i];
+        emitProgress(
+          i,
+          50 + (i / count) * 45,
+          "reading",
+          info.name
+        );
         let imagePreview: string | undefined;
         if (!info.is_dir && rawFile && isImageFile(rawFile, info.name)) {
           imagePreview = await readAsDataUrl(rawFile);
         }
-        resolved.push({
+        const item: ResolvedDropItem = {
           name: info.name,
           path: info.path,
           is_dir: info.is_dir,
           imagePreview,
-        });
+        };
+        resolved.push(item);
+        callbacks?.onItemResolved?.(i, item);
+        emitProgress(
+          i + 1,
+          50 + ((i + 1) / count) * 50,
+          i + 1 === count ? "done" : "reading",
+          info.name
+        );
       }
       return resolved;
     }
@@ -258,16 +348,25 @@ export function resolveDroppedOsItems(
     // Fallback: HTML5 FileSystemEntry / File list (browser mode)
     const fallback: ResolvedDropItem[] = [];
     if (entries.length > 0) {
-      for (const entry of entries) {
+      const count = entries.length;
+      for (let i = 0; i < count; i++) {
+        const entry = entries[i];
+        emitProgress(
+          i,
+          45 + (i / count) * 50,
+          "reading",
+          entry.name
+        );
+        let item: ResolvedDropItem;
         if (entry.isDirectory) {
           const dirEntry = entry as FileSystemDirectoryEntry;
           const childEntries = await readAllDirectoryEntries(dirEntry);
-          fallback.push({
+          item = {
             name: entry.name,
             path: entry.fullPath || entry.name,
             is_dir: true,
             cachedFiles: childEntries,
-          });
+          };
         } else {
           const fileEntry = entry as FileSystemFileEntry;
           const fileObj = await new Promise<File | null>((resolve) =>
@@ -280,30 +379,61 @@ export function resolveDroppedOsItems(
           if (fileObj && isImageFile(fileObj, entry.name)) {
             imagePreview = await readAsDataUrl(fileObj);
           }
-          fallback.push({
+          item = {
             name: entry.name,
             path: entry.fullPath || entry.name,
             is_dir: false,
             imagePreview,
-          });
+          };
         }
+        fallback.push(item);
+        callbacks?.onItemResolved?.(i, item);
+        emitProgress(
+          i + 1,
+          45 + ((i + 1) / count) * 55,
+          i + 1 === count ? "done" : "reading",
+          entry.name
+        );
       }
     } else if (fileList.length > 0) {
-      for (const f of fileList) {
+      const count = fileList.length;
+      for (let i = 0; i < count; i++) {
+        const f = fileList[i];
+        emitProgress(i, 45 + (i / count) * 50, "reading", f.name);
         let imagePreview: string | undefined;
         if (isImageFile(f)) {
           imagePreview = await readAsDataUrl(f);
         }
-        fallback.push({
+        const item: ResolvedDropItem = {
           name: f.name,
           path: f.name,
           is_dir: false,
           imagePreview,
-        });
+        };
+        fallback.push(item);
+        callbacks?.onItemResolved?.(i, item);
+        emitProgress(
+          i + 1,
+          45 + ((i + 1) / count) * 55,
+          i + 1 === count ? "done" : "reading",
+          f.name
+        );
       }
     }
     return fallback;
   })();
+
+  return { immediateItems, promise };
+}
+
+/**
+ * Resolves dropped OS files/folders from an HTML5 DataTransfer.
+ * Must be invoked synchronously inside the `onDrop` event handler before any `await`.
+ */
+export function resolveDroppedOsItems(
+  dt: DataTransfer
+): Promise<ResolvedDropItem[]> {
+  return startResolveDroppedOsItems(dt).promise;
 }
 
 // ---- Inline folder link token helpers (`[[C:\path\to\folder]]`) ------------

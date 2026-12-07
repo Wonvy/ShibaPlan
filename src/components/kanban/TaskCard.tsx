@@ -10,8 +10,10 @@ import {
   Copy,
   FileText,
   Folder,
+  FolderPlus,
   Globe,
   Image as ImageIcon,
+  Loader2,
   Pencil,
   Play,
   Star,
@@ -98,6 +100,7 @@ export interface TaskCardProps {
   expandedFolders: Record<string, boolean>;
   folderFiles: Record<string, FolderEntry[]>;
   loadingFolders: Record<string, boolean>;
+  resolvingStatus?: { label: string; percent: number };
   /** Current locale; only used to re-render when the language changes. */
   locale: string;
   t: TranslateFn;
@@ -981,6 +984,7 @@ const TaskCardImpl: React.FC<TaskCardProps> = ({
   isBeingDragged,
   insertPosition,
   isCollapsed,
+  resolvingStatus,
   t,
   actions,
 }) => {
@@ -1182,6 +1186,8 @@ const TaskCardImpl: React.FC<TaskCardProps> = ({
         } transition-colors duration-150 ${
           isFileDragOver
             ? "border-primary/70 bg-primary/[0.1] ring-2 ring-primary/35 shadow-card-hover"
+            : resolvingStatus
+            ? "border-primary/50 bg-primary/[0.05] shadow-card-rest"
             : isSelected
             ? "border-primary/70 bg-primary/[0.09] ring-1 ring-primary/50 shadow-card-rest"
             : isBeingDragged
@@ -1197,6 +1203,12 @@ const TaskCardImpl: React.FC<TaskCardProps> = ({
             : "border-border/75 bg-card shadow-card-rest hover:border-foreground/15 hover:bg-surface-elevated"
         }`}
       >
+        {isFileDragOver && (
+          <div className="pointer-events-none mb-1.5 flex items-center gap-1.5 rounded bg-primary/15 px-2 py-1 text-[10.5px] font-medium text-primary">
+            <FolderPlus className="h-3 w-3 shrink-0" />
+            <span className="truncate">松手附加文件夹 / 文件到此卡片</span>
+          </div>
+        )}
         <div className="flex items-start gap-2">
           {/* Selection order badge when selected, otherwise Minimalist Hairline Checkbox */}
           {isSelected && selectionOrder !== null ? (
@@ -1620,6 +1632,25 @@ const TaskCardImpl: React.FC<TaskCardProps> = ({
               >
                 <Trash2 className="h-3 w-3" />
               </button>
+            </div>
+          </div>
+        )}
+        {resolvingStatus && (
+          <div className="mt-1.5 rounded bg-primary/[0.08] px-2 py-1">
+            <div className="flex items-center justify-between gap-1.5 text-[10.5px] text-primary">
+              <span className="flex min-w-0 items-center gap-1.5 font-medium">
+                <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                <span className="truncate">{resolvingStatus.label}</span>
+              </span>
+              <span className="shrink-0 font-mono text-[10px] tabular-nums text-primary/80">
+                {resolvingStatus.percent}%
+              </span>
+            </div>
+            <div className="mt-1 h-0.5 w-full overflow-hidden rounded-full bg-primary/20">
+              <div
+                className="h-full rounded-full bg-primary transition-all duration-200"
+                style={{ width: `${resolvingStatus.percent}%` }}
+              />
             </div>
           </div>
         )}

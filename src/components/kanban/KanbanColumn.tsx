@@ -3,10 +3,13 @@ import { createPortal } from "react-dom";
 import {
   ArrowLeft,
   CalendarClock,
+  Check,
   ChevronDown,
   ChevronRight,
   Folder,
+  FolderPlus,
   History,
+  Loader2,
   Maximize2,
   Minimize2,
   Pencil,
@@ -19,6 +22,7 @@ import {
 import { BoardColumn, ColumnGroup, TaskItem } from "../../types";
 import { FolderEntry } from "../../lib/storage";
 import { InsertPosition, TranslateFn } from "./constants";
+import { DropResolveProgress } from "./dropUtils";
 import { TaskCard, TaskCardActions } from "./TaskCard";
 
 /** Referentially stable column-level callbacks. */
@@ -80,6 +84,9 @@ export interface KanbanColumnProps {
   colWidth: number;
   folderHeight: number | undefined;
   isDropTarget: boolean;
+  isOsFileDragOver?: boolean;
+  dropProgress?: DropResolveProgress;
+  resolvingTaskMap?: Record<string, { label: string; percent: number }>;
   isDraggingColumn: boolean;
   insertSide: "left" | "right" | null;
   isNextColInsertLeft: boolean;
@@ -318,6 +325,9 @@ const KanbanColumnImpl: React.FC<KanbanColumnProps> = ({
   colWidth,
   folderHeight,
   isDropTarget,
+  isOsFileDragOver = false,
+  dropProgress,
+  resolvingTaskMap,
   isDraggingColumn,
   insertSide,
   isNextColInsertLeft,
@@ -494,6 +504,39 @@ const KanbanColumnImpl: React.FC<KanbanColumnProps> = ({
           </div>
 
           <div className="space-y-2.5">
+            {isDropTarget && isOsFileDragOver && (
+              <div className="flex items-center gap-1.5 rounded-md border border-dashed border-primary/70 bg-primary/10 px-2 py-1 text-[11px] font-medium text-primary">
+                <FolderPlus className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">松手添加文件夹 / 文件</span>
+              </div>
+            )}
+            {dropProgress && (
+              <div className="rounded-md border border-primary/35 bg-primary/[0.07] px-2 py-1.5">
+                <div className="flex items-center justify-between gap-1.5 text-[11px]">
+                  <span className="flex min-w-0 items-center gap-1.5 font-medium text-primary">
+                    {dropProgress.stage === "done" ? (
+                      <Check className="h-3 w-3 shrink-0" />
+                    ) : (
+                      <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                    )}
+                    <span className="truncate">
+                      {dropProgress.stage === "done"
+                        ? `已导入 ${dropProgress.total} 项`
+                        : `解析中 ${dropProgress.completed}/${dropProgress.total}`}
+                    </span>
+                  </span>
+                  <span className="shrink-0 font-mono text-[10px] tabular-nums text-primary/80">
+                    {dropProgress.percent}%
+                  </span>
+                </div>
+                <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-primary/15">
+                  <div
+                    className="h-full rounded-full bg-primary transition-all duration-200"
+                    style={{ width: `${dropProgress.percent}%` }}
+                  />
+                </div>
+              </div>
+            )}
             <div className="flex items-end justify-between gap-2">
               <div className="flex items-baseline gap-3">
                 <div>
@@ -613,6 +656,7 @@ const KanbanColumnImpl: React.FC<KanbanColumnProps> = ({
         expandedFolders={expandedFolders}
         folderFiles={folderFiles}
         loadingFolders={loadingFolders}
+        resolvingStatus={resolvingTaskMap?.[task.id]}
         locale={locale}
         t={t}
         actions={cardActions}
@@ -851,6 +895,45 @@ const KanbanColumnImpl: React.FC<KanbanColumnProps> = ({
             </button>
           </div>
         </div>
+
+        {/* OS Folder / File Drag-Over Feedback Banner */}
+        {isDropTarget && isOsFileDragOver && (
+          <div className="pointer-events-none mb-2 flex items-center gap-2 rounded-md border border-dashed border-primary/70 bg-primary/10 px-2.5 py-2 text-[11.5px] font-medium text-primary shadow-sm">
+            <FolderPlus className="h-4 w-4 shrink-0" />
+            <span className="truncate">松手立即添加文件夹 / 文件到此列</span>
+          </div>
+        )}
+
+        {/* OS Folder / File Drop Resolution Progress Bar */}
+        {dropProgress && (
+          <div className="mb-2 rounded-md border border-primary/35 bg-primary/[0.07] px-2.5 py-1.5">
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <span className="flex min-w-0 items-center gap-1.5 font-medium text-primary">
+                {dropProgress.stage === "done" ? (
+                  <Check className="h-3.5 w-3.5 shrink-0" />
+                ) : (
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                )}
+                <span className="truncate">
+                  {dropProgress.stage === "done"
+                    ? `已添加 ${dropProgress.total} 个项目`
+                    : dropProgress.currentName
+                    ? `正在解析 (${dropProgress.completed}/${dropProgress.total}) · ${dropProgress.currentName}`
+                    : `正在解析文件夹 (${dropProgress.completed}/${dropProgress.total})…`}
+                </span>
+              </span>
+              <span className="shrink-0 font-mono text-[10px] tabular-nums text-primary/85">
+                {dropProgress.percent}%
+              </span>
+            </div>
+            <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-primary/15">
+              <div
+                className="h-full rounded-full bg-primary transition-all duration-200"
+                style={{ width: `${dropProgress.percent}%` }}
+              />
+            </div>
+          </div>
+        )}
 
         {/* Inline Add Task (Column top when not targeting a specific group) */}
         {isAddingTask && !addingTaskGroupId && (

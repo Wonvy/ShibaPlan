@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { AlertTriangle, Calendar, CalendarCheck2, Download, SquarePen, X } from "lucide-react";
+import { AlertTriangle, Calendar, CalendarCheck2, Check, Download, FolderPlus, Loader2, SquarePen, X } from "lucide-react";
 import { BoardColumn, TaskAttachment, TaskItem } from "../../types";
 import { exportEventsToIcs } from "../../lib/calendarSync";
 import { openPathInOs } from "../../lib/storage";
@@ -18,10 +18,11 @@ import {
 import { dateWithOffset } from "./constants";
 import { AttachmentIcon } from "./AttachmentIcon";
 import {
+  DropResolveProgress,
   getTaskAttachments,
   isOsFileDrag,
   mergeTaskAttachments,
-  resolveDroppedOsItems,
+  startResolveDroppedOsItems,
   stripLegacyFolderTokens,
 } from "./dropUtils";
 
@@ -180,6 +181,8 @@ export const TaskEditorDialog: React.FC<{
   );
   const [editAttachments, setEditAttachments] = useState<TaskAttachment[]>([]);
   const [isDragOverForm, setIsDragOverForm] = useState(false);
+  const [formDropProgress, setFormDropProgress] =
+    useState<DropResolveProgress | null>(null);
 
   // Re-seed form fields during render when a new task or create modal is opened.
   if (seedKey && seedKey !== seededKey) {
@@ -219,23 +222,56 @@ export const TaskEditorDialog: React.FC<{
     e.preventDefault();
     e.stopPropagation();
     setIsDragOverForm(false);
-    const dropPromise = resolveDroppedOsItems(e.dataTransfer);
-    void dropPromise.then((items) => {
-      if (items.length === 0) return;
-      const firstImg = items.find((it) => it.imagePreview)?.imagePreview;
-      if (firstImg) {
-        setEditImagePreview(firstImg);
+    const { immediateItems, promise: dropPromise } = startResolveDroppedOsItems(
+      e.dataTransfer,
+      {
+        onProgress: (p) => setFormDropProgress(p),
       }
-      const nonImageItems = items.filter((it) => !it.imagePreview);
-      if (nonImageItems.length > 0) {
-        const incoming: TaskAttachment[] = nonImageItems.map((it) => ({
-          path: it.path,
-          name: it.name,
-          is_dir: it.is_dir,
-        }));
-        setEditAttachments((prev) => mergeTaskAttachments(prev, incoming));
-      }
-    });
+    );
+
+    const tempPaths = new Set(
+      immediateItems.map((it) => it.path.trim().toLowerCase())
+    );
+    if (immediateItems.length > 0) {
+      setFormDropProgress({
+        completed: 0,
+        total: immediateItems.length,
+        percent: 15,
+        stage: "resolving",
+        currentName: immediateItems[0]?.name,
+      });
+      const immediateAtts: TaskAttachment[] = immediateItems.map((it) => ({
+        path: it.path,
+        name: it.name,
+        is_dir: it.is_dir,
+      }));
+      setEditAttachments((prev) => mergeTaskAttachments(prev, immediateAtts));
+    }
+
+    void dropPromise
+      .then((items) => {
+        if (items.length === 0) return;
+        const firstImg = items.find((it) => it.imagePreview)?.imagePreview;
+        if (firstImg) {
+          setEditImagePreview(firstImg);
+        }
+        const nonImageItems = items.filter((it) => !it.imagePreview);
+        setEditAttachments((prev) => {
+          const withoutTemp = prev.filter(
+            (a) => !tempPaths.has(a.path.trim().toLowerCase())
+          );
+          if (nonImageItems.length === 0) return withoutTemp;
+          const incoming: TaskAttachment[] = nonImageItems.map((it) => ({
+            path: it.path,
+            name: it.name,
+            is_dir: it.is_dir,
+          }));
+          return mergeTaskAttachments(withoutTemp, incoming);
+        });
+      })
+      .finally(() => {
+        setFormDropProgress(null);
+      });
   };
 
   const handleFormPaste = (e: React.ClipboardEvent) => {
@@ -362,6 +398,41 @@ export const TaskEditorDialog: React.FC<{
             onChange={(e) => setEditNotes(e.target.value)}
             placeholder={t("kanban.taskNotesPlaceholder")}
           />
+
+          {isDragOverForm && (
+            <div className="flex items-center gap-2 rounded-md border border-dashed border-primary/70 bg-primary/10 px-2.5 py-2 text-xs font-medium text-primary">
+              <FolderPlus className="h-4 w-4 shrink-0" />
+              <span>松手立即添加文件夹 / 文件作为附件</span>
+            </div>
+          )}
+
+          {formDropProgress && (
+            <div className="rounded-md border border-primary/35 bg-primary/[0.07] px-2.5 py-1.5">
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="flex min-w-0 items-center gap-1.5 font-medium text-primary">
+                  {formDropProgress.stage === "done" ? (
+                    <Check className="h-3.5 w-3.5 shrink-0" />
+                  ) : (
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                  )}
+                  <span className="truncate">
+                    {formDropProgress.currentName
+                      ? `正在解析 (${formDropProgress.completed}/${formDropProgress.total}) · ${formDropProgress.currentName}`
+                      : `正在解析文件夹 (${formDropProgress.completed}/${formDropProgress.total})…`}
+                  </span>
+                </span>
+                <span className="shrink-0 font-mono text-[10px] tabular-nums text-primary/85">
+                  {formDropProgress.percent}%
+                </span>
+              </div>
+              <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-primary/15">
+                <div
+                  className="h-full rounded-full bg-primary transition-all duration-200"
+                  style={{ width: `${formDropProgress.percent}%` }}
+                />
+              </div>
+            </div>
+          )}
 
           {editAttachments.length > 0 && (
             <div className="flex flex-wrap gap-1.5">

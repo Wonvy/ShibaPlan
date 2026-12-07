@@ -49,11 +49,13 @@ import {
 } from "./kanban/constants";
 import { useStableCallback } from "./kanban/useStableCallback";
 import {
+  DropResolveProgress,
   buildTasksFromResolvedItems,
+  extractFolderDisplayName,
   getTaskAttachments,
   isOsFileDrag,
   mergeTaskAttachments,
-  resolveDroppedOsItems,
+  startResolveDroppedOsItems,
 } from "./kanban/dropUtils";
 import { TaskCardActions } from "./kanban/TaskCard";
 import { KanbanColumn, KanbanColumnActions } from "./kanban/KanbanColumn";
@@ -1317,10 +1319,70 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
   // Drag & Drop state
   const [dragTaskId, setDragTaskId] = useState<string | null>(null);
   const [dragOverColId, setDragOverColId] = useState<string | null>(null);
+  const [isOsFileDragOver, setIsOsFileDragOver] = useState(false);
   const [dragOverSlot, setDragOverSlot] = useState<{
     taskId: string;
     position: InsertPosition;
   } | null>(null);
+
+  // Optimistic OS folder/file drop progress (transient UI state, never persisted)
+  const [columnDropProgress, setColumnDropProgress] = useState<
+    Record<string, DropResolveProgress>
+  >({});
+  const [resolvingTaskMap, setResolvingTaskMap] = useState<
+    Record<string, { label: string; percent: number }>
+  >({});
+  const dropProgressTimersRef = useRef<Record<string, number>>({});
+
+  const updateColumnDropProgress = useCallback(
+    (colId: string, progress: DropResolveProgress) => {
+      const existingTimer = dropProgressTimersRef.current[colId];
+      if (existingTimer) {
+        window.clearTimeout(existingTimer);
+        delete dropProgressTimersRef.current[colId];
+      }
+      setColumnDropProgress((prev) => ({ ...prev, [colId]: progress }));
+    },
+    []
+  );
+
+  const finishColumnDropProgress = useCallback(
+    (colId: string, total: number, currentName?: string) => {
+      const existingTimer = dropProgressTimersRef.current[colId];
+      if (existingTimer) {
+        window.clearTimeout(existingTimer);
+      }
+      setColumnDropProgress((prev) => ({
+        ...prev,
+        [colId]: {
+          completed: total,
+          total,
+          percent: 100,
+          stage: "done",
+          currentName,
+        },
+      }));
+      dropProgressTimersRef.current[colId] = window.setTimeout(() => {
+        delete dropProgressTimersRef.current[colId];
+        setColumnDropProgress((prev) => {
+          if (!(colId in prev)) return prev;
+          const next = { ...prev };
+          delete next[colId];
+          return next;
+        });
+      }, 900);
+    },
+    []
+  );
+
+  useEffect(() => {
+    const timers = dropProgressTimersRef.current;
+    return () => {
+      for (const id of Object.keys(timers)) {
+        window.clearTimeout(timers[id]);
+      }
+    };
+  }, []);
 
   // Hovered column id is only read by the paste handler; keep in a ref so
   // hovering columns never triggers a React re-render of the board.
@@ -1474,8 +1536,10 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
           if (payload.kind === "over" || payload.kind === "enter") {
             const colId = findColumnAtPoint(payload.x, payload.y);
             setDragOverColId(colId);
+            setIsOsFileDragOver(Boolean(colId));
           } else if (payload.kind === "leave") {
             setDragOverColId(null);
+            setIsOsFileDragOver(false);
           } else if (payload.kind === "drop") {
             const ws = workspaceRef.current;
             const targetColId =
@@ -1483,21 +1547,23 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
               ws.columns[0]?.id ??
               null;
             setDragOverColId(null);
+            setIsOsFileDragOver(false);
             if (!targetColId || payload.paths.length === 0) return;
 
-            const newTasks: TaskItem[] = [];
-            for (const rawPath of payload.paths) {
-              const info = await inspectPath(rawPath);
-              if (!info) continue;
-              newTasks.push({
+            // Immediately create & display cards for dropped folders/files before async inspectPath
+            const now = new Date().toISOString();
+            const optimisticEntries = payload.paths.map((rawPath) => {
+              const name = extractFolderDisplayName(rawPath) || rawPath;
+              const likelyDir = !/\.[^./\\]+$/.test(name);
+              const task: TaskItem = {
                 id: uid("task"),
-                title: info.name,
+                title: name,
                 columnId: targetColId,
                 attachments: [
                   {
-                    path: info.path,
-                    name: info.name,
-                    is_dir: info.is_dir,
+                    path: rawPath,
+                    name,
+                    is_dir: likelyDir,
                   },
                 ],
                 importance: 2,
@@ -1505,14 +1571,90 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
                 estimatedMinutes: EFFORT_MINUTES.S,
                 actualMinutes: 0,
                 status: "todo",
-                createdAt: new Date().toISOString(),
-              });
-            }
+                createdAt: now,
+              };
+              return { rawPath, initialTitle: name, task };
+            });
 
-            if (newTasks.length > 0) {
-              onUpdateRef.current({
-                ...ws,
-                tasks: [...newTasks, ...ws.tasks],
+            const nextWs: WorkspaceData = {
+              ...ws,
+              tasks: [
+                ...optimisticEntries.map((e) => e.task),
+                ...ws.tasks,
+              ],
+            };
+            workspaceRef.current = nextWs;
+            onUpdateRef.current(nextWs);
+
+            const total = optimisticEntries.length;
+            updateColumnDropProgress(targetColId, {
+              completed: 0,
+              total,
+              percent: 15,
+              stage: "resolving",
+              currentName: optimisticEntries[0]?.initialTitle,
+            });
+            setResolvingTaskMap((prev) => {
+              const next = { ...prev };
+              for (const entry of optimisticEntries) {
+                next[entry.task.id] = { label: "正在解析路径…", percent: 20 };
+              }
+              return next;
+            });
+
+            try {
+              for (let i = 0; i < optimisticEntries.length; i++) {
+                const { rawPath, initialTitle, task } = optimisticEntries[i];
+                updateColumnDropProgress(targetColId, {
+                  completed: i,
+                  total,
+                  percent: 20 + Math.round((i / total) * 75),
+                  stage: "reading",
+                  currentName: initialTitle,
+                });
+                const info = await inspectPath(rawPath).catch(() => null);
+                if (info) {
+                  const cur = workspaceRef.current;
+                  const updatedWs: WorkspaceData = {
+                    ...cur,
+                    tasks: cur.tasks.map((t) =>
+                      t.id === task.id
+                        ? {
+                            ...t,
+                            title: t.title === initialTitle ? info.name : t.title,
+                            attachments: [
+                              {
+                                path: info.path,
+                                name: info.name,
+                                is_dir: info.is_dir,
+                              },
+                            ],
+                          }
+                        : t
+                    ),
+                  };
+                  workspaceRef.current = updatedWs;
+                  onUpdateRef.current(updatedWs);
+                }
+                setResolvingTaskMap((prev) => {
+                  if (!(task.id in prev)) return prev;
+                  const next = { ...prev };
+                  delete next[task.id];
+                  return next;
+                });
+              }
+            } finally {
+              finishColumnDropProgress(
+                targetColId,
+                total,
+                optimisticEntries[total - 1]?.initialTitle
+              );
+              setResolvingTaskMap((prev) => {
+                const next = { ...prev };
+                for (const entry of optimisticEntries) {
+                  delete next[entry.task.id];
+                }
+                return next;
               });
             }
           }
@@ -2152,51 +2294,248 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
 
       // 0. Check if OS files or folders were dropped via HTML5 DataTransfer (works in Browser & WebView2)
       if (!dragTaskId && isOsFileDrag(e.dataTransfer)) {
-        const dropPromise = resolveDroppedOsItems(e.dataTransfer);
-        void dropPromise.then((items) => {
-          if (items.length === 0) return;
-          const cur = workspaceRef.current;
+        const optimisticMap: {
+          taskId: string;
+          initialTitle: string;
+          tempPath: string;
+        }[] = [];
 
-          // If dropped directly onto an existing task card, attach all dropped
-          // folders & files to that card's `attachments` list (shown as footer icon/menu)
-          // without altering the card's text or creating a new card.
+        const applyResolvedItemToTask = (
+          index: number,
+          item: {
+            name: string;
+            path: string;
+            is_dir: boolean;
+            imagePreview?: string;
+            cachedFiles?: FolderEntry[];
+          }
+        ) => {
+          const entry = optimisticMap[index];
+          if (!entry) return;
+          const cur = workspaceRef.current;
+          const updatedWs: WorkspaceData = {
+            ...cur,
+            tasks: cur.tasks.map((t) =>
+              t.id === entry.taskId
+                ? {
+                    ...t,
+                    title: t.title === entry.initialTitle ? item.name : t.title,
+                    attachments: [
+                      {
+                        path: item.path,
+                        name: item.name,
+                        is_dir: item.is_dir,
+                      },
+                    ],
+                    imagePreview: item.imagePreview ?? t.imagePreview,
+                    cachedFiles: item.cachedFiles ?? t.cachedFiles,
+                  }
+                : t
+            ),
+          };
+          workspaceRef.current = updatedWs;
+          onUpdateRef.current(updatedWs);
+          setResolvingTaskMap((prev) => {
+            if (!(entry.taskId in prev)) return prev;
+            const next = { ...prev };
+            delete next[entry.taskId];
+            return next;
+          });
+        };
+
+        const { immediateItems, promise: dropPromise } =
+          startResolveDroppedOsItems(e.dataTransfer, {
+            onProgress: (progress) => {
+              updateColumnDropProgress(targetColId, progress);
+              if (targetTaskId) {
+                setResolvingTaskMap((prev) => ({
+                  ...prev,
+                  [targetTaskId]: {
+                    label:
+                      progress.stage === "reading"
+                        ? "正在读取内容…"
+                        : "正在解析路径…",
+                    percent: progress.percent,
+                  },
+                }));
+              } else if (optimisticMap.length > 0) {
+                setResolvingTaskMap((prev) => {
+                  const next = { ...prev };
+                  for (const entry of optimisticMap) {
+                    if (entry.taskId in next) {
+                      next[entry.taskId] = {
+                        label:
+                          progress.stage === "reading"
+                            ? "正在读取内容…"
+                            : "正在解析路径…",
+                        percent: progress.percent,
+                      };
+                    }
+                  }
+                  return next;
+                });
+              }
+            },
+            onItemResolved: (index, item) => {
+              if (!targetTaskId) {
+                applyResolvedItemToTask(index, item);
+              }
+            },
+          });
+
+        const totalImmediate = immediateItems.length;
+
+        // Immediately display dropped folders/files at 0ms before async path resolution finishes
+        if (totalImmediate > 0) {
+          updateColumnDropProgress(targetColId, {
+            completed: 0,
+            total: totalImmediate,
+            percent: 15,
+            stage: "resolving",
+            currentName: immediateItems[0]?.name,
+          });
+
           if (targetTaskId) {
-            const incoming = items.map((it) => ({
+            const tempIncoming = immediateItems.map((it) => ({
               path: it.path,
               name: it.name,
               is_dir: it.is_dir,
             }));
-            const firstImg = items.find((it) => it.imagePreview)?.imagePreview;
-            const updatedTasks = cur.tasks.map((t) => {
-              if (t.id !== targetTaskId) return t;
-              const merged = mergeTaskAttachments(
-                getTaskAttachments(t),
-                incoming
-              );
-              return {
-                ...t,
-                attachments: merged,
-                imagePreview: t.imagePreview ?? firstImg,
-              };
-            });
-            onUpdateRef.current({
+            const cur = workspaceRef.current;
+            const updatedWs: WorkspaceData = {
               ...cur,
-              tasks: updatedTasks,
-            });
-            return;
-          }
-
-          const created = buildTasksFromResolvedItems(items, targetColId);
-          if (created.length > 0) {
-            onUpdateRef.current({
+              tasks: cur.tasks.map((t) => {
+                if (t.id !== targetTaskId) return t;
+                return {
+                  ...t,
+                  attachments: mergeTaskAttachments(
+                    getTaskAttachments(t),
+                    tempIncoming
+                  ),
+                };
+              }),
+            };
+            workspaceRef.current = updatedWs;
+            onUpdateRef.current(updatedWs);
+            setResolvingTaskMap((prev) => ({
+              ...prev,
+              [targetTaskId]: { label: "正在解析路径…", percent: 20 },
+            }));
+          } else {
+            const created = buildTasksFromResolvedItems(
+              immediateItems,
+              targetColId
+            );
+            for (let i = 0; i < created.length; i++) {
+              optimisticMap.push({
+                taskId: created[i].id,
+                initialTitle: created[i].title,
+                tempPath: immediateItems[i].path,
+              });
+            }
+            const cur = workspaceRef.current;
+            const nextWs: WorkspaceData = {
               ...cur,
               tasks: [...created, ...cur.tasks],
+            };
+            workspaceRef.current = nextWs;
+            onUpdateRef.current(nextWs);
+            setResolvingTaskMap((prev) => {
+              const next = { ...prev };
+              for (const entry of optimisticMap) {
+                next[entry.taskId] = { label: "正在解析路径…", percent: 20 };
+              }
+              return next;
             });
           }
-        });
+        }
+
+        const tempPathSet = new Set(
+          immediateItems.map((it) => it.path.trim().toLowerCase())
+        );
+
+        void dropPromise
+          .then((items) => {
+            const cur = workspaceRef.current;
+            if (items.length === 0) return;
+
+            // If dropped directly onto an existing task card, replace temporary
+            // optimistic attachments with final resolved real OS paths.
+            if (targetTaskId) {
+              const incoming = items.map((it) => ({
+                path: it.path,
+                name: it.name,
+                is_dir: it.is_dir,
+              }));
+              const firstImg = items.find((it) => it.imagePreview)?.imagePreview;
+              const updatedWs: WorkspaceData = {
+                ...cur,
+                tasks: cur.tasks.map((t) => {
+                  if (t.id !== targetTaskId) return t;
+                  const baseAtts = getTaskAttachments(t).filter(
+                    (a) => !tempPathSet.has(a.path.trim().toLowerCase())
+                  );
+                  const merged = mergeTaskAttachments(baseAtts, incoming);
+                  return {
+                    ...t,
+                    attachments: merged,
+                    imagePreview: t.imagePreview ?? firstImg,
+                  };
+                }),
+              };
+              workspaceRef.current = updatedWs;
+              onUpdateRef.current(updatedWs);
+              return;
+            }
+
+            // Reconcile any items that were not yet created optimistically (e.g. when immediateItems was empty or shorter)
+            if (optimisticMap.length === 0) {
+              const created = buildTasksFromResolvedItems(items, targetColId);
+              if (created.length > 0) {
+                const nextWs: WorkspaceData = {
+                  ...cur,
+                  tasks: [...created, ...cur.tasks],
+                };
+                workspaceRef.current = nextWs;
+                onUpdateRef.current(nextWs);
+              }
+            } else if (items.length > optimisticMap.length) {
+              const extra = buildTasksFromResolvedItems(
+                items.slice(optimisticMap.length),
+                targetColId
+              );
+              if (extra.length > 0) {
+                const nextWs: WorkspaceData = {
+                  ...cur,
+                  tasks: [...extra, ...cur.tasks],
+                };
+                workspaceRef.current = nextWs;
+                onUpdateRef.current(nextWs);
+              }
+            }
+          })
+          .finally(() => {
+            const finalTotal = Math.max(totalImmediate, 1);
+            finishColumnDropProgress(
+              targetColId,
+              finalTotal,
+              immediateItems[finalTotal - 1]?.name
+            );
+            setResolvingTaskMap((prev) => {
+              const next = { ...prev };
+              if (targetTaskId) {
+                delete next[targetTaskId];
+              }
+              for (const entry of optimisticMap) {
+                delete next[entry.taskId];
+              }
+              return next;
+            });
+          });
 
         setDragTaskId(null);
         setDragOverColId(null);
+        setIsOsFileDragOver(false);
         setDragOverSlot(null);
         return;
       }
@@ -2550,6 +2889,11 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
         );
         return;
       }
+      const osDrag = !dragTaskId && isOsFileDrag(e.dataTransfer);
+      if (osDrag) {
+        e.dataTransfer.dropEffect = "copy";
+      }
+      setIsOsFileDragOver((prev) => (prev === osDrag ? prev : osDrag));
       setDragOverColId((prev) => (prev === colId ? prev : colId));
     }
   );
@@ -2559,6 +2903,7 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
       const related = e.relatedTarget as Node | null;
       if (related && e.currentTarget.contains(related)) return;
       setDragOverColId((prev) => (prev === colId ? null : prev));
+      setIsOsFileDragOver(false);
       setDragOverColSlot((prev) => (prev?.colId === colId ? null : prev));
     },
     []
@@ -3225,6 +3570,9 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
                     colWidth={colWidth}
                     folderHeight={folderHeight}
                     isDropTarget={dragOverColId === col.id}
+                    isOsFileDragOver={dragOverColId === col.id && isOsFileDragOver}
+                    dropProgress={columnDropProgress[col.id]}
+                    resolvingTaskMap={resolvingTaskMap}
                     isDraggingColumn={dragColId === col.id}
                     insertSide={insertSide}
                     isNextColInsertLeft={isNextColInsertLeft}
