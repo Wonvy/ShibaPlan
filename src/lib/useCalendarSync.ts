@@ -103,13 +103,36 @@ export function useCalendarSync({
         const errorText =
           res.failed > 0 ? res.errors.slice(0, 2).join("；") : undefined;
 
+        const hasActivity =
+          res.createdOrUpdated > 0 ||
+          res.deleted > 0 ||
+          res.pulledUpserted > 0 ||
+          res.pulledDeleted > 0 ||
+          res.failed > 0 ||
+          !options?.silent;
+
         onUpdateWorkspaceSilent((prev) => {
+          const prevCfg = getCalendarSyncConfig(prev);
+          const prevHistory = prevCfg.syncHistory ?? [];
+          const nextHistory = hasActivity
+            ? [
+                {
+                  syncedAt: res.syncedAt,
+                  ok: res.ok,
+                  summary,
+                  error: errorText,
+                },
+                ...prevHistory,
+              ].slice(0, 8)
+            : prevHistory;
+
           const mergedConfig: CalendarSyncConfig = {
-            ...getCalendarSyncConfig(prev),
+            ...prevCfg,
             ...(options?.overrideConfig ?? {}),
             lastSyncAt: res.syncedAt,
             lastSyncSummary: summary,
             lastSyncError: errorText,
+            syncHistory: nextHistory,
           };
 
           let nextWs: WorkspaceData = {
@@ -154,17 +177,29 @@ export function useCalendarSync({
         return res;
       } catch (err) {
         const msg = err instanceof Error ? err.message : "日历同步失败";
-        onUpdateWorkspaceSilent((prev) => ({
-          ...prev,
-          settings: {
-            ...prev.settings,
-            calendarSync: {
-              ...getCalendarSyncConfig(prev),
-              ...(options?.overrideConfig ?? {}),
-              lastSyncError: msg,
+        onUpdateWorkspaceSilent((prev) => {
+          const prevCfg = getCalendarSyncConfig(prev);
+          return {
+            ...prev,
+            settings: {
+              ...prev.settings,
+              calendarSync: {
+                ...prevCfg,
+                ...(options?.overrideConfig ?? {}),
+                lastSyncError: msg,
+                syncHistory: [
+                  {
+                    syncedAt: new Date().toISOString(),
+                    ok: false,
+                    summary: "同步失败",
+                    error: msg,
+                  },
+                  ...(prevCfg.syncHistory ?? []),
+                ].slice(0, 8),
+              },
             },
-          },
-        }));
+          };
+        });
         onNotify(`日历同步失败：${msg}`);
         return null;
       } finally {

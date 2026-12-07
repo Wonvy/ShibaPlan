@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { AlertTriangle, Calendar, CalendarCheck2, Check, Download, FolderPlus, Loader2, SquarePen, X } from "lucide-react";
 import { BoardColumn, TaskAttachment, TaskItem } from "../../types";
-import { exportEventsToIcs } from "../../lib/calendarSync";
+import { computeDurationFromTimes, exportEventsToIcs } from "../../lib/calendarSync";
 import { openPathInOs } from "../../lib/storage";
 import { useI18n } from "../../lib/i18n";
 import { Button } from "../ui/button";
@@ -148,6 +148,7 @@ export interface TaskEditFields {
   notes: string | undefined;
   dueDate: string | undefined;
   startTime: string | undefined;
+  endTime: string | undefined;
   syncToCalendar: boolean | undefined;
   imagePreview: string | undefined;
   attachments: TaskAttachment[] | undefined;
@@ -173,6 +174,7 @@ export const TaskEditorDialog: React.FC<{
   const [editNotes, setEditNotes] = useState("");
   const [editDueDate, setEditDueDate] = useState("");
   const [editStartTime, setEditStartTime] = useState("");
+  const [editEndTime, setEditEndTime] = useState("");
   const [editSyncToCalendar, setEditSyncToCalendar] = useState<
     boolean | undefined
   >(undefined);
@@ -201,6 +203,7 @@ export const TaskEditorDialog: React.FC<{
       setEditNotes(isRedundant ? "" : cleanedNotes);
       setEditDueDate(task.dueDate ?? "");
       setEditStartTime(task.startTime ?? "");
+      setEditEndTime(task.endTime ?? "");
       setEditSyncToCalendar(task.syncToCalendar);
       setEditImagePreview(task.imagePreview);
       setEditAttachments(existingAtts);
@@ -209,6 +212,7 @@ export const TaskEditorDialog: React.FC<{
       setEditNotes("");
       setEditDueDate("");
       setEditStartTime("");
+      setEditEndTime("");
       setEditSyncToCalendar(undefined);
       setEditImagePreview(undefined);
       setEditAttachments([]);
@@ -302,6 +306,7 @@ export const TaskEditorDialog: React.FC<{
       notes: editNotes.trim() || undefined,
       dueDate: editDueDate || undefined,
       startTime: editStartTime || undefined,
+      endTime: editStartTime && editEndTime ? editEndTime : undefined,
       syncToCalendar: editDueDate ? editSyncToCalendar : undefined,
       imagePreview: editImagePreview,
       attachments: editAttachments.length > 0 ? editAttachments : undefined,
@@ -501,6 +506,7 @@ export const TaskEditorDialog: React.FC<{
                     onClick={() => {
                       setEditDueDate("");
                       setEditStartTime("");
+                      setEditEndTime("");
                     }}
                     className="text-destructive hover:text-destructive"
                   >
@@ -510,7 +516,7 @@ export const TaskEditorDialog: React.FC<{
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-3 gap-2">
               <DatePicker
                 value={editDueDate}
                 onChange={setEditDueDate}
@@ -519,8 +525,17 @@ export const TaskEditorDialog: React.FC<{
               />
               <TimePicker
                 value={editStartTime}
-                onChange={setEditStartTime}
-                placeholder="选择时间"
+                onChange={(val) => {
+                  setEditStartTime(val);
+                  if (!val) setEditEndTime("");
+                }}
+                placeholder="开始时间"
+                clearable
+              />
+              <TimePicker
+                value={editEndTime}
+                onChange={setEditEndTime}
+                placeholder="结束时间"
                 clearable
               />
             </div>
@@ -552,7 +567,12 @@ export const TaskEditorDialog: React.FC<{
                           description: editNotes.trim() || undefined,
                           dueDate: editDueDate,
                           startTime: editStartTime || undefined,
-                          durationMinutes: task?.estimatedMinutes || 60,
+                          durationMinutes:
+                            computeDurationFromTimes(
+                              editStartTime || undefined,
+                              editEndTime || undefined
+                            ) ??
+                            (task?.estimatedMinutes || 60),
                           reminderMinutes: 15,
                           allDayReminderHour: 9,
                           completed: task?.status === "done",

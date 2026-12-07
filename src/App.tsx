@@ -698,7 +698,36 @@ const MainWorkspace: React.FC<MainWorkspaceProps> = ({
   };
 
   const handleExportWorkspaceBackup = () => {
-    const blob = new Blob([JSON.stringify(workspace, null, 2)], {
+    const sanitizedProfiles = workspace.settings.ai?.profiles
+      ? Object.fromEntries(
+          Object.entries(workspace.settings.ai.profiles).map(([k, p]) => [
+            k,
+            { ...p, apiKey: "" },
+          ])
+        )
+      : undefined;
+
+    const sanitizedWorkspace: WorkspaceData = {
+      ...workspace,
+      settings: {
+        ...workspace.settings,
+        ai: workspace.settings.ai
+          ? {
+              ...workspace.settings.ai,
+              apiKey: "",
+              profiles: sanitizedProfiles,
+            }
+          : undefined,
+        calendarSync: workspace.settings.calendarSync
+          ? {
+              ...workspace.settings.calendarSync,
+              password: "",
+            }
+          : undefined,
+      },
+    };
+
+    const blob = new Blob([JSON.stringify(sanitizedWorkspace, null, 2)], {
       type: "application/json;charset=utf-8",
     });
     const url = URL.createObjectURL(blob);
@@ -708,7 +737,7 @@ const MainWorkspace: React.FC<MainWorkspaceProps> = ({
     a.download = `shibaplan-backup-${stamp}.json`;
     a.click();
     URL.revokeObjectURL(url);
-    onNotify("已导出完整工作区备份");
+    onNotify("已导出工作区备份（已自动脱敏日历密码与 API Key）");
   };
 
   const handleImportWorkspaceBackup = async (

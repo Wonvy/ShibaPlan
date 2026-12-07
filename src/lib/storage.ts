@@ -250,6 +250,9 @@ function normalizeWorkspace(raw: Partial<WorkspaceData>): WorkspaceData {
               : undefined,
           lastSyncError:
             typeof cs.lastSyncError === "string" ? cs.lastSyncError : undefined,
+          syncHistory: Array.isArray(cs.syncHistory)
+            ? cs.syncHistory.slice(0, 10)
+            : [],
         };
       })(),
     },

@@ -66,6 +66,7 @@ export interface TaskItem {
   status: TaskStatus;
   dueDate?: string; // YYYY-MM-DD
   startTime?: string; // HH:mm
+  endTime?: string; // HH:mm
   syncToCalendar?: boolean; // true=force sync, false=force exclude, undefined=follow rule
   externalCalendarUid?: string; // CalDAV UID when imported from external calendar (iCloud/etc.)
   imagePreview?: string;
@@ -391,6 +392,13 @@ export type CalendarSyncProvider = "icloud" | "custom";
 
 export type CalendarSyncCompletedBehavior = "mark_done" | "remove" | "keep";
 
+export interface CalendarSyncHistoryEntry {
+  syncedAt: string;
+  ok: boolean;
+  summary: string;
+  error?: string;
+}
+
 export interface CalendarSyncConfig {
   enabled: boolean;
   provider: CalendarSyncProvider;
@@ -412,6 +420,7 @@ export interface CalendarSyncConfig {
   lastSyncAt?: string;
   lastSyncSummary?: string;
   lastSyncError?: string;
+  syncHistory?: CalendarSyncHistoryEntry[];
 }
 
 export interface AppSettings {

@@ -1,6 +1,7 @@
 import React from "react";
 import {
   Calendar,
+  CalendarCheck2,
   CalendarClock,
   Check,
   CheckSquare,
@@ -62,6 +63,7 @@ export interface AreaContextMenuProps {
   // card actions
   startRenameTask: (task: TaskItem, colId: string) => void;
   openTaskEditor: (task: TaskItem) => void;
+  toggleTaskCalendarSync: (task: TaskItem) => void;
   startFocus: (task: TaskItem) => void;
   toggleStar: (task: TaskItem) => void;
   setTaskPriorityColor: (
@@ -108,6 +110,7 @@ export const AreaContextMenu: React.FC<AreaContextMenuProps> = ({
   close,
   startRenameTask,
   openTaskEditor,
+  toggleTaskCalendarSync,
   startFocus,
   toggleStar,
   setTaskPriorityColor,
@@ -231,6 +234,28 @@ export const AreaContextMenu: React.FC<AreaContextMenuProps> = ({
               >
                 <Calendar className="h-3.5 w-3.5 text-zinc-400" />
                 <span>{t("kanban.schedule")}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  toggleTaskCalendarSync(ctxTask);
+                  close();
+                }}
+                className={itemCls}
+              >
+                <CalendarCheck2
+                  className={`h-3.5 w-3.5 ${
+                    ctxTask.syncToCalendar === true
+                      ? "text-primary"
+                      : "text-zinc-400"
+                  }`}
+                />
+                <span>
+                  {ctxTask.syncToCalendar === true
+                    ? "取消同步到系统日历"
+                    : "同步到系统日历"}
+                </span>
               </button>
 
               {!isDone && (

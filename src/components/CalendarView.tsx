@@ -28,6 +28,7 @@ import {
   buildMemoCalendarEvent,
   buildTaskCalendarEvent,
   exportEventsToIcs,
+  formatTaskTimeRange,
   getCalendarSyncConfig,
   isMemoSelectedForCalendar,
   isTaskSelectedForCalendar,
@@ -105,6 +106,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   const [quickTitle, setQuickTitle] = useState("");
   const [quickTime, setQuickTime] = useState("");
   const [quickSyncCalendar, setQuickSyncCalendar] = useState(false);
+  const [onlySynced, setOnlySynced] = useState(false);
   const [quickColId, setQuickColId] = useState(
     workspace.columns[0]?.id ?? ""
   );
@@ -220,6 +222,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     const map = new Map<string, TaskItem[]>();
     workspace.tasks.forEach((task) => {
       if (!task.dueDate) return;
+      if (onlySynced && !isTaskSelectedForCalendar(task, calSyncConfig)) return;
       const list = map.get(task.dueDate) ?? [];
       list.push(task);
       map.set(task.dueDate, list);
@@ -236,18 +239,19 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       });
     });
     return map;
-  }, [workspace.tasks]);
+  }, [workspace.tasks, onlySynced, calSyncConfig]);
 
   const memosByDate = useMemo(() => {
     const map = new Map<string, MemoItem[]>();
     (workspace.memos ?? []).forEach((memo) => {
       if (!memo.expiresAt) return;
+      if (onlySynced && !isMemoSelectedForCalendar(memo, calSyncConfig)) return;
       const list = map.get(memo.expiresAt) ?? [];
       list.push(memo);
       map.set(memo.expiresAt, list);
     });
     return map;
-  }, [workspace.memos]);
+  }, [workspace.memos, onlySynced, calSyncConfig]);
 
   const dailyNotesByDate = useMemo(() => {
     const map = new Map<string, MemoItem[]>();
@@ -551,6 +555,25 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
         </div>
 
         <div className="flex items-center gap-2">
+          {/* Filter: Only Show Calendar-Synced Items */}
+          <button
+            type="button"
+            onClick={() => setOnlySynced((v) => !v)}
+            className={`flex h-7 items-center gap-1.5 rounded-md border px-2 text-xs transition-colors ${
+              onlySynced
+                ? "border-primary/45 bg-primary/15 text-primary font-medium"
+                : "border-border bg-surface text-muted-foreground hover:bg-accent hover:text-foreground"
+            }`}
+            title={
+              onlySynced
+                ? "当前仅显示已勾选同步到系统日历的日程（点击恢复全部）"
+                : "仅看已同步到系统日历的日程"
+            }
+          >
+            <CalendarCheck2 className="h-3.5 w-3.5" />
+            <span className="hidden md:inline">仅看已同步</span>
+          </button>
+
           {/* System Calendar Sync Quick Control */}
           <div className="flex items-center rounded-md border border-border bg-surface p-0.5">
             {calendarSyncConfigured ? (
@@ -821,7 +844,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                       />
                       {task.startTime && (
                         <span className="shrink-0 font-mono text-xs text-muted-foreground">
-                          {task.startTime}
+                          {formatTaskTimeRange(task.startTime, task.endTime)}
                         </span>
                       )}
                       <span className="truncate flex-1">{task.title}</span>
@@ -949,7 +972,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                       {task.startTime && (
                         <span className="flex items-center gap-0.5 font-mono text-shiba-400/90">
                           <Clock className="h-2.5 w-2.5" />
-                          {task.startTime}
+                          {formatTaskTimeRange(task.startTime, task.endTime)}
                         </span>
                       )}
                       <span>预估 {task.estimatedMinutes}m</span>
@@ -1142,7 +1165,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                           </span>
                           {task.startTime && (
                             <span className="font-mono text-primary">
-                              {task.startTime}
+                              {formatTaskTimeRange(task.startTime, task.endTime)}
                             </span>
                           )}
                         </div>

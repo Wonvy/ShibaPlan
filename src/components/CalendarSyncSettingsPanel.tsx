@@ -911,6 +911,75 @@ export const CalendarSyncSettingsPanel: React.FC<
           </div>
         </div>
       </div>
+
+      {/* Recent Sync History */}
+      {(savedConfig.syncHistory?.length ?? 0) > 0 && (
+        <>
+          <Separator />
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-foreground">
+                最近同步记录
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  commitConfig(buildDraftConfig({ syncHistory: [] }))
+                }
+                className="text-[11px] text-muted-foreground hover:text-foreground"
+              >
+                清空记录
+              </button>
+            </div>
+            <div className="space-y-1 rounded-lg border border-border/70 bg-surface/50 p-2">
+              {savedConfig.syncHistory!.slice(0, 8).map((entry, idx) => {
+                let timeLabel = entry.syncedAt;
+                try {
+                  const dt = new Date(entry.syncedAt);
+                  if (!Number.isNaN(dt.getTime())) {
+                    timeLabel = dt.toLocaleString("zh-CN", {
+                      month: "2-digit",
+                      day: "2-digit",
+                      hour: "2-digit",
+                      minute: "2-digit",
+                      second: "2-digit",
+                    });
+                  }
+                } catch {
+                  // keep raw
+                }
+                return (
+                  <div
+                    key={`${entry.syncedAt}-${idx}`}
+                    className="flex items-start justify-between gap-2 rounded px-1.5 py-1 text-[11px] hover:bg-accent/40"
+                  >
+                    <div className="flex items-start gap-1.5 min-w-0">
+                      <span
+                        className={`mt-1 h-1.5 w-1.5 shrink-0 rounded-full ${
+                          entry.ok ? "bg-emerald-500" : "bg-destructive"
+                        }`}
+                      />
+                      <div className="min-w-0">
+                        <div className="truncate text-foreground">
+                          {entry.summary}
+                        </div>
+                        {entry.error && (
+                          <div className="truncate text-destructive">
+                            {entry.error}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                    <span className="shrink-0 font-mono text-[10.5px] text-muted-foreground">
+                      {timeLabel}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </>
+      )}
     </div>
   );
 };

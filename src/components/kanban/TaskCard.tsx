@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   Calendar,
+  CalendarCheck2,
   Check,
   ChevronDown,
   ChevronRight,
@@ -20,6 +21,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { formatTaskTimeRange } from "../../lib/calendarSync";
 import { TaskAttachment, TaskItem } from "../../types";
 import { FolderEntry, isTauriRuntime, openPathInOs } from "../../lib/storage";
 import {
@@ -1501,16 +1503,26 @@ const TaskCardImpl: React.FC<TaskCardProps> = ({
                     {hideTodayDateLabel ? (
                       <>
                         <Clock className="h-2.5 w-2.5" />
-                        <span>{task.startTime}</span>
+                        <span>
+                          {formatTaskTimeRange(task.startTime, task.endTime)}
+                        </span>
                       </>
                     ) : (
                       <>
                         <Calendar className="h-2.5 w-2.5" />
                         <span>
                           {formatShortDate(task.dueDate)}
-                          {task.startTime ? ` ${task.startTime}` : ""}
+                          {task.startTime
+                            ? ` ${formatTaskTimeRange(task.startTime, task.endTime)}`
+                            : ""}
                         </span>
                       </>
+                    )}
+                    {task.syncToCalendar === true && (
+                      <CalendarCheck2
+                        className="h-2.5 w-2.5 shrink-0 text-primary"
+                        aria-label="已同步到系统日历"
+                      />
                     )}
                   </TaskQuickScheduleTrigger>
                 )}

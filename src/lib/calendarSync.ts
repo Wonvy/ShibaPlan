@@ -122,6 +122,44 @@ export function isMemoSelectedForCalendar(
   return Boolean(config.autoSyncExpiringMemos);
 }
 
+export function computeDurationFromTimes(
+  startTime?: string,
+  endTime?: string
+): number | undefined {
+  if (!startTime || !endTime) return undefined;
+  const sm = /^(\d{1,2}):(\d{2})/.exec(startTime.trim());
+  const em = /^(\d{1,2}):(\d{2})/.exec(endTime.trim());
+  if (!sm || !em) return undefined;
+  const startTotal = Number(sm[1]) * 60 + Number(sm[2]);
+  const endTotal = Number(em[1]) * 60 + Number(em[2]);
+  const diff = endTotal - startTotal;
+  if (diff >= 15 && diff <= 24 * 60) return diff;
+  return undefined;
+}
+
+export function computeEndTimeFromDuration(
+  startTime?: string,
+  durationMinutes?: number | null
+): string | undefined {
+  if (!startTime || !durationMinutes || durationMinutes <= 0) return undefined;
+  const sm = /^(\d{1,2}):(\d{2})/.exec(startTime.trim());
+  if (!sm) return undefined;
+  const startTotal = Number(sm[1]) * 60 + Number(sm[2]);
+  const endTotal = startTotal + Math.round(durationMinutes);
+  if (endTotal >= 24 * 60) return undefined;
+  const hh = String(Math.floor(endTotal / 60)).padStart(2, "0");
+  const mm = String(endTotal % 60).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+export function formatTaskTimeRange(
+  startTime?: string,
+  endTime?: string
+): string {
+  if (!startTime) return "";
+  return endTime ? `${startTime}–${endTime}` : startTime;
+}
+
 export function buildTaskCalendarEvent(
   task: TaskItem,
   config: CalendarSyncConfig,
@@ -145,6 +183,11 @@ export function buildTaskCalendarEvent(
   descLines.push("");
   descLines.push("来自 ShibaPlan");
 
+  const explicitDuration = computeDurationFromTimes(
+    task.startTime,
+    task.endTime
+  );
+
   return {
     uid: task.externalCalendarUid || `shibaplan-task-${task.id}`,
     summary: `${prefix}${task.title}`,
@@ -152,9 +195,10 @@ export function buildTaskCalendarEvent(
     dueDate: task.dueDate,
     startTime: task.startTime || undefined,
     durationMinutes:
-      task.estimatedMinutes && task.estimatedMinutes > 0
+      explicitDuration ??
+      (task.estimatedMinutes && task.estimatedMinutes > 0
         ? task.estimatedMinutes
-        : 60,
+        : 60),
     reminderMinutes: config.reminderMinutes,
     allDayReminderHour: config.allDayReminderHour,
     category: project?.name || col?.title || "ShibaPlan",
@@ -510,6 +554,11 @@ export function applyPulledCalendarEvents(
     const cleanTitle = ev.summary.replace(/^✓\s*/, "").trim() || "无标题日程";
     const cleanNotes = cleanPulledDescription(ev.description);
 
+    const pulledEndTime = computeEndTimeFromDuration(
+      ev.startTime || undefined,
+      ev.durationMinutes
+    );
+
     if (taskIdx !== -1) {
       const target = nextTasks[taskIdx];
       nextTasks[taskIdx] = {
@@ -517,6 +566,7 @@ export function applyPulledCalendarEvents(
         title: cleanTitle,
         dueDate: ev.dueDate,
         startTime: ev.startTime || undefined,
+        endTime: ev.startTime ? pulledEndTime : undefined,
         estimatedMinutes:
           typeof ev.durationMinutes === "number" && ev.durationMinutes > 0
             ? ev.durationMinutes
@@ -554,6 +604,7 @@ export function applyPulledCalendarEvents(
         status: "todo",
         dueDate: ev.dueDate,
         startTime: ev.startTime || undefined,
+        endTime: ev.startTime ? pulledEndTime : undefined,
         syncToCalendar: true,
         externalCalendarUid: ev.uid,
         createdAt: new Date().toISOString(),

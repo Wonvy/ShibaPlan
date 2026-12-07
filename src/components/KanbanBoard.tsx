@@ -1719,6 +1719,22 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
     setEditingTask(task);
   }, []);
 
+  const toggleTaskCalendarSync = useStableCallback((task: TaskItem) => {
+    const ws = workspaceRef.current;
+    const nextFlag = task.syncToCalendar !== true;
+    const nextDueDate = nextFlag
+      ? task.dueDate || getLocalTodayStr()
+      : task.dueDate;
+    onUpdateRef.current({
+      ...ws,
+      tasks: ws.tasks.map((t) =>
+        t.id === task.id
+          ? { ...t, dueDate: nextDueDate, syncToCalendar: nextFlag }
+          : t
+      ),
+    });
+  });
+
   const openAddTaskModal = useCallback((colId: string) => {
     setEditingTask(null);
     setCreatingTaskColId(colId);
@@ -1746,6 +1762,7 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
         notes: fields.notes,
         dueDate: fields.dueDate || (isScheduleTarget ? defaultScheduleDate : undefined),
         startTime: fields.startTime,
+        endTime: fields.endTime,
         syncToCalendar: fields.syncToCalendar,
         imagePreview: fields.imagePreview,
         attachments: fields.attachments,
@@ -1778,6 +1795,7 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
               notes: fields.notes,
               dueDate: fields.dueDate,
               startTime: fields.startTime,
+              endTime: fields.endTime,
               syncToCalendar: fields.syncToCalendar,
               imagePreview: fields.imagePreview,
               attachments: fields.attachments,
@@ -3843,6 +3861,7 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
           close={() => setAreaContextMenu(null)}
           startRenameTask={startRenameTask}
           openTaskEditor={openTaskEditor}
+          toggleTaskCalendarSync={toggleTaskCalendarSync}
           startFocus={handleStartFocus}
           toggleStar={toggleStar}
           setTaskPriorityColor={setTaskPriorityColor}
