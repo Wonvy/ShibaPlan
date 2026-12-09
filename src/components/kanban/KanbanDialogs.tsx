@@ -1,7 +1,15 @@
 import React, { useState } from "react";
-import { AlertTriangle, Calendar, CalendarCheck2, Check, Download, FolderPlus, Loader2, SquarePen, X } from "lucide-react";
-import { BoardColumn, TaskAttachment, TaskItem } from "../../types";
+import { AlertTriangle, Calendar, CalendarCheck2, Check, Download, FolderPlus, Loader2, Repeat, SquarePen, X } from "lucide-react";
+import { BoardColumn, RecurrenceFrequency, TaskAttachment, TaskItem, TaskRecurrence } from "../../types";
 import { computeDurationFromTimes, exportEventsToIcs } from "../../lib/calendarSync";
+import {
+  WEEKDAY_ORDER,
+  formatRecurrenceLabel,
+  getNextRecurrenceDate,
+  normalizeRecurrence,
+  parseLocalDateKey,
+  toIcsRrule,
+} from "../../lib/recurrence";
 import { openPathInOs } from "../../lib/storage";
 import { useI18n } from "../../lib/i18n";
 import { Button } from "../ui/button";
@@ -149,10 +157,43 @@ export interface TaskEditFields {
   dueDate: string | undefined;
   startTime: string | undefined;
   endTime: string | undefined;
+  recurrence: TaskRecurrence | undefined;
   syncToCalendar: boolean | undefined;
   imagePreview: string | undefined;
   attachments: TaskAttachment[] | undefined;
 }
+
+const RECURRENCE_FREQ_OPTIONS: {
+  id: "none" | RecurrenceFrequency;
+  labelKey: string;
+}[] = [
+  { id: "none", labelKey: "recurrence.none" },
+  { id: "daily", labelKey: "recurrence.daily" },
+  { id: "weekdays", labelKey: "recurrence.weekdays" },
+  { id: "weekly", labelKey: "recurrence.weekly" },
+  { id: "monthly", labelKey: "recurrence.monthly" },
+  { id: "yearly", labelKey: "recurrence.yearly" },
+];
+
+const WEEKDAY_SHORT_ZH: Record<number, string> = {
+  1: "一",
+  2: "二",
+  3: "三",
+  4: "四",
+  5: "五",
+  6: "六",
+  0: "日",
+};
+
+const WEEKDAY_SHORT_EN: Record<number, string> = {
+  1: "Mo",
+  2: "Tu",
+  3: "We",
+  4: "Th",
+  5: "Fr",
+  6: "Sa",
+  0: "Su",
+};
 
 /**
  * Owns the editor's form state so typing does not re-render the board.
@@ -166,7 +207,8 @@ export const TaskEditorDialog: React.FC<{
   onSave: (fields: TaskEditFields) => void;
   onCreate?: (colId: string, fields: TaskEditFields) => void;
 }> = ({ task, creatingInColId = null, onClose, onSave, onCreate }) => {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const isEn = locale.toLowerCase().startsWith("en");
   const isCreateMode = !task && Boolean(creatingInColId);
   const seedKey = task ? `edit:${task.id}` : creatingInColId ? `create:${creatingInColId}` : null;
   const [seededKey, setSeededKey] = useState<string | null>(null);
@@ -175,6 +217,10 @@ export const TaskEditorDialog: React.FC<{
   const [editDueDate, setEditDueDate] = useState("");
   const [editStartTime, setEditStartTime] = useState("");
   const [editEndTime, setEditEndTime] = useState("");
+  const [editRecFreq, setEditRecFreq] = useState<"none" | RecurrenceFrequency>("none");
+  const [editRecInterval, setEditRecInterval] = useState(1);
+  const [editRecWeekdays, setEditRecWeekdays] = useState<number[]>([]);
+  const [editRecEndDate, setEditRecEndDate] = useState("");
   const [editSyncToCalendar, setEditSyncToCalendar] = useState<
     boolean | undefined
   >(undefined);
@@ -204,6 +250,10 @@ export const TaskEditorDialog: React.FC<{
       setEditDueDate(task.dueDate ?? "");
       setEditStartTime(task.startTime ?? "");
       setEditEndTime(task.endTime ?? "");
+      setEditRecFreq(task.recurrence?.frequency ?? "none");
+      setEditRecInterval(task.recurrence?.interval ?? 1);
+      setEditRecWeekdays(task.recurrence?.weekdays ?? []);
+      setEditRecEndDate(task.recurrence?.endDate ?? "");
       setEditSyncToCalendar(task.syncToCalendar);
       setEditImagePreview(task.imagePreview);
       setEditAttachments(existingAtts);
@@ -213,6 +263,10 @@ export const TaskEditorDialog: React.FC<{
       setEditDueDate("");
       setEditStartTime("");
       setEditEndTime("");
+      setEditRecFreq("none");
+      setEditRecInterval(1);
+      setEditRecWeekdays([]);
+      setEditRecEndDate("");
       setEditSyncToCalendar(undefined);
       setEditImagePreview(undefined);
       setEditAttachments([]);
@@ -220,6 +274,47 @@ export const TaskEditorDialog: React.FC<{
   } else if (!seedKey && seededKey) {
     setSeededKey(null);
   }
+
+  const draftRecurrence: TaskRecurrence | undefined =
+    editRecFreq === "none"
+      ? undefined
+      : normalizeRecurrence({
+          frequency: editRecFreq,
+          interval: editRecFreq === "weekdays" ? 1 : editRecInterval,
+          weekdays:
+            editRecFreq === "weekly" && editRecWeekdays.length > 0
+              ? editRecWeekdays
+              : undefined,
+          endDate: editRecEndDate || undefined,
+        });
+
+  const handleSelectRecFreq = (freq: "none" | RecurrenceFrequency) => {
+    setEditRecFreq(freq);
+    if (freq === "none") {
+      setEditRecInterval(1);
+      setEditRecWeekdays([]);
+      setEditRecEndDate("");
+      return;
+    }
+    const anchorDate = editDueDate || dateWithOffset(0);
+    if (!editDueDate) {
+      setEditDueDate(anchorDate);
+    }
+    if (freq === "weekly" && editRecWeekdays.length === 0) {
+      const dt = parseLocalDateKey(anchorDate);
+      if (dt) setEditRecWeekdays([dt.getDay()]);
+    }
+  };
+
+  const toggleRecWeekday = (day: number) => {
+    setEditRecWeekdays((prev) => {
+      if (prev.includes(day)) {
+        // Keep at least one day selected when editing weekly weekdays
+        return prev.length > 1 ? prev.filter((d) => d !== day) : prev;
+      }
+      return [...prev, day];
+    });
+  };
 
   const handleFormDrop = (e: React.DragEvent) => {
     if (!isOsFileDrag(e.dataTransfer)) return;
@@ -301,13 +396,16 @@ export const TaskEditorDialog: React.FC<{
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!editTitle.trim()) return;
+    const effectiveDueDate =
+      editDueDate || (draftRecurrence ? dateWithOffset(0) : undefined);
     const fields: TaskEditFields = {
       title: editTitle.trim(),
       notes: editNotes.trim() || undefined,
-      dueDate: editDueDate || undefined,
+      dueDate: effectiveDueDate,
       startTime: editStartTime || undefined,
       endTime: editStartTime && editEndTime ? editEndTime : undefined,
-      syncToCalendar: editDueDate ? editSyncToCalendar : undefined,
+      recurrence: effectiveDueDate ? draftRecurrence : undefined,
+      syncToCalendar: effectiveDueDate ? editSyncToCalendar : undefined,
       imagePreview: editImagePreview,
       attachments: editAttachments.length > 0 ? editAttachments : undefined,
     };
@@ -507,6 +605,10 @@ export const TaskEditorDialog: React.FC<{
                       setEditDueDate("");
                       setEditStartTime("");
                       setEditEndTime("");
+                      setEditRecFreq("none");
+                      setEditRecInterval(1);
+                      setEditRecWeekdays([]);
+                      setEditRecEndDate("");
                     }}
                     className="text-destructive hover:text-destructive"
                   >
@@ -519,7 +621,15 @@ export const TaskEditorDialog: React.FC<{
             <div className="grid grid-cols-3 gap-2">
               <DatePicker
                 value={editDueDate}
-                onChange={setEditDueDate}
+                onChange={(val) => {
+                  setEditDueDate(val);
+                  if (!val) {
+                    setEditRecFreq("none");
+                    setEditRecInterval(1);
+                    setEditRecWeekdays([]);
+                    setEditRecEndDate("");
+                  }
+                }}
                 placeholder="选择日期"
                 clearable
               />
@@ -538,6 +648,116 @@ export const TaskEditorDialog: React.FC<{
                 placeholder="结束时间"
                 clearable
               />
+            </div>
+
+            {/* Recurrence configuration */}
+            <div className="space-y-2 rounded-lg border border-border/70 bg-surface/45 px-2.5 py-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                  <Repeat
+                    className={`h-3.5 w-3.5 ${
+                      draftRecurrence ? "text-primary" : "text-muted-foreground"
+                    }`}
+                  />
+                  <span>{t("recurrence.label")}</span>
+                </span>
+                {draftRecurrence && (
+                  <span className="truncate font-mono text-[11px] text-primary">
+                    {formatRecurrenceLabel(draftRecurrence, locale)}
+                    {(() => {
+                      const anchor = editDueDate || dateWithOffset(0);
+                      const next = getNextRecurrenceDate(
+                        anchor,
+                        draftRecurrence,
+                        anchor
+                      );
+                      return next
+                        ? ` · ${t("recurrence.nextOccurrence", { date: next })}`
+                        : "";
+                    })()}
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-6 gap-1">
+                {RECURRENCE_FREQ_OPTIONS.map((opt) => {
+                  const active = editRecFreq === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => handleSelectRecFreq(opt.id)}
+                      className={`rounded-md py-1 text-[11px] font-medium transition-colors ${
+                        active
+                          ? "bg-primary text-primary-foreground shadow-sm"
+                          : "bg-muted/60 text-muted-foreground hover:bg-accent hover:text-foreground"
+                      }`}
+                    >
+                      {t(opt.labelKey)}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {editRecFreq !== "none" && (
+                <div className="space-y-2 pt-0.5">
+                  {editRecFreq === "weekly" && (
+                    <div className="grid grid-cols-7 gap-1">
+                      {WEEKDAY_ORDER.map((day) => {
+                        const selected = editRecWeekdays.includes(day);
+                        return (
+                          <button
+                            key={day}
+                            type="button"
+                            onClick={() => toggleRecWeekday(day)}
+                            className={`rounded-md border py-1 text-[11px] font-medium transition-colors ${
+                              selected
+                                ? "border-primary/60 bg-primary/15 text-primary"
+                                : "border-border/60 bg-background/60 text-muted-foreground hover:bg-accent hover:text-foreground"
+                            }`}
+                          >
+                            {isEn ? WEEKDAY_SHORT_EN[day] : WEEKDAY_SHORT_ZH[day]}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    {editRecFreq !== "weekdays" && (
+                      <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                        <span>{t("recurrence.every")}</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={99}
+                          value={editRecInterval}
+                          onChange={(e) => {
+                            const v = Math.max(
+                              1,
+                              Math.min(99, parseInt(e.target.value || "1", 10) || 1)
+                            );
+                            setEditRecInterval(v);
+                          }}
+                          className="h-7 w-14 rounded-md border border-border bg-background px-2 text-center font-mono text-xs text-foreground focus:border-ring focus:outline-none"
+                        />
+                        <span>{t(`recurrence.unit.${editRecFreq}`)}</span>
+                      </div>
+                    )}
+
+                    <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                      <span className="shrink-0">{t("recurrence.endDate")}</span>
+                      <DatePicker
+                        value={editRecEndDate}
+                        onChange={setEditRecEndDate}
+                        placeholder={t("recurrence.neverEnds")}
+                        clearable
+                        className="w-36"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
 
             {editDueDate && (
@@ -577,6 +797,10 @@ export const TaskEditorDialog: React.FC<{
                           allDayReminderHour: 9,
                           completed: task?.status === "done",
                           sourceKind: "task",
+                          rrule: toIcsRrule(
+                            draftRecurrence,
+                            Boolean(editStartTime)
+                          ),
                         },
                       ],
                       filename: `${editDueDate}-${editTitle.trim().slice(0, 24)}.ics`,

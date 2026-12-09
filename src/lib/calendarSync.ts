@@ -9,6 +9,7 @@ import {
   WorkspaceData,
 } from "../types";
 import { createDefaultCalendarSyncConfig, isTauriRuntime, uid } from "./storage";
+import { toIcsRrule } from "./recurrence";
 
 export const DEFAULT_ICLOUD_CALDAV_URL = "https://caldav.icloud.com";
 
@@ -37,6 +38,7 @@ export interface CalendarSyncEventInput {
   category?: string;
   completed: boolean;
   sourceKind: "task" | "memo";
+  rrule?: string;
 }
 
 export interface PulledCalendarEvent {
@@ -204,6 +206,7 @@ export function buildTaskCalendarEvent(
     category: project?.name || col?.title || "ShibaPlan",
     completed: isDone,
     sourceKind: "task",
+    rrule: toIcsRrule(task.recurrence, Boolean(task.startTime)),
   };
 }
 
@@ -362,6 +365,10 @@ export function buildIcsCalendarDocument(
       const compact = ev.dueDate.replace(/-/g, "");
       lines.push(`DTSTART;VALUE=DATE:${compact}`);
       lines.push(`DTEND;VALUE=DATE:${addOneDayDateKey(ev.dueDate)}`);
+    }
+
+    if (ev.rrule?.trim()) {
+      lines.push(`RRULE:${ev.rrule.trim()}`);
     }
 
     if (ev.description?.trim()) {

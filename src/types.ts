@@ -6,6 +6,23 @@ export type TaskStatus = "todo" | "in_progress" | "done";
 
 export type TaskPriorityColor = "urgent" | "important" | "normal";
 
+export type RecurrenceFrequency =
+  | "daily"
+  | "weekdays"
+  | "weekly"
+  | "monthly"
+  | "yearly";
+
+export interface TaskRecurrence {
+  frequency: RecurrenceFrequency;
+  /** Repeat every N units (default 1, e.g. every 2 weeks) */
+  interval?: number;
+  /** For weekly: days of week (0 = Sun, 1 = Mon, ..., 6 = Sat) */
+  weekdays?: number[];
+  /** Optional inclusive end date (YYYY-MM-DD) */
+  endDate?: string;
+}
+
 export interface TaskAttachment {
   path: string;
   name: string;
@@ -67,6 +84,11 @@ export interface TaskItem {
   dueDate?: string; // YYYY-MM-DD
   startTime?: string; // HH:mm
   endTime?: string; // HH:mm
+  recurrence?: TaskRecurrence;
+  /** Original recurring task id on auto-generated completed history entries */
+  recurrenceParentId?: string;
+  /** Number of cycles completed for a recurring task */
+  completedCount?: number;
   syncToCalendar?: boolean; // true=force sync, false=force exclude, undefined=follow rule
   externalCalendarUid?: string; // CalDAV UID when imported from external calendar (iCloud/etc.)
   imagePreview?: string;

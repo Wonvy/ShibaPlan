@@ -17,12 +17,14 @@ import {
   Loader2,
   Pencil,
   Play,
+  Repeat,
   Star,
   Trash2,
   X,
 } from "lucide-react";
 import { formatTaskTimeRange } from "../../lib/calendarSync";
-import { TaskAttachment, TaskItem } from "../../types";
+import { formatRecurrenceLabel } from "../../lib/recurrence";
+import { RecurrenceFrequency, TaskAttachment, TaskItem, TaskRecurrence } from "../../types";
 import { FolderEntry, isTauriRuntime, openPathInOs } from "../../lib/storage";
 import {
   AreaMenuRequest,
@@ -71,6 +73,7 @@ export interface TaskCardActions {
   cycleEffort: (task: TaskItem) => void;
   setEstimatedMinutes: (task: TaskItem, minutes: number) => void;
   setTaskSchedule: (taskId: string, dueDate?: string, startTime?: string) => void;
+  setTaskRecurrence: (taskId: string, recurrence?: TaskRecurrence) => void;
   openTaskEditor: (task: TaskItem) => void;
   startRename: (task: TaskItem, colId: string) => void;
   commitRename: (taskId: string, title: string) => void;
@@ -635,20 +638,35 @@ const InlineTitleInput: React.FC<{
 
 const QUICK_TIME_PRESETS = ["09:00", "14:00", "18:00", "20:00"] as const;
 
+const QUICK_REPEAT_PRESETS: {
+  id: "none" | RecurrenceFrequency;
+  label: string;
+}[] = [
+  { id: "none", label: "不重复" },
+  { id: "daily", label: "每天" },
+  { id: "weekdays", label: "工作日" },
+  { id: "weekly", label: "每周" },
+  { id: "monthly", label: "每月" },
+];
+
 const TaskQuickScheduleTrigger: React.FC<{
   task: TaskItem;
+  locale: string;
   disabled?: boolean;
   onOpenEditor: () => void;
   onScheduleChange: (dueDate?: string, startTime?: string) => void;
+  onRecurrenceChange: (recurrence?: TaskRecurrence) => void;
   onOpenChange?: (open: boolean) => void;
   className: string;
   title: string;
   children: React.ReactNode;
 }> = ({
   task,
+  locale,
   disabled = false,
   onOpenEditor,
   onScheduleChange,
+  onRecurrenceChange,
   onOpenChange,
   className,
   title,
@@ -727,7 +745,7 @@ const TaskQuickScheduleTrigger: React.FC<{
     if (!el) return;
     const rect = el.getBoundingClientRect();
     const popoverW = 272;
-    const estH = 356;
+    const estH = 412;
     const left = Math.max(
       8,
       Math.min(rect.right - popoverW, window.innerWidth - popoverW - 8)
@@ -863,10 +881,13 @@ const TaskQuickScheduleTrigger: React.FC<{
                     : "快捷设置日期与时间"}
                 </span>
               </div>
-              {(task.dueDate || task.startTime) && (
+              {(task.dueDate || task.startTime || task.recurrence) && (
                 <button
                   type="button"
-                  onClick={() => onScheduleChange(undefined, undefined)}
+                  onClick={() => {
+                    onScheduleChange(undefined, undefined);
+                    if (task.recurrence) onRecurrenceChange(undefined);
+                  }}
                   className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-destructive hover:bg-destructive/12"
                 >
                   清除
@@ -962,6 +983,66 @@ const TaskQuickScheduleTrigger: React.FC<{
                 )}
               </div>
             </div>
+
+            {/* Quick Repeat Row */}
+            <div className="mt-2 space-y-1.5 border-t border-border/60 pt-2">
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="flex items-center gap-1 text-[11px] text-muted-foreground">
+                  <Repeat
+                    className={`h-3 w-3 shrink-0 ${
+                      task.recurrence ? "text-primary" : "text-muted-foreground"
+                    }`}
+                  />
+                  <span>
+                    {task.recurrence
+                      ? formatRecurrenceLabel(task.recurrence, locale)
+                      : "重复周期"}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearTimers();
+                    setOpen(false);
+                    onOpenEditor();
+                  }}
+                  className="rounded px-1 py-0.5 text-[10.5px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                >
+                  自定义…
+                </button>
+              </div>
+              <div className="grid grid-cols-5 gap-1">
+                {QUICK_REPEAT_PRESETS.map((opt) => {
+                  const active =
+                    opt.id === "none"
+                      ? !task.recurrence
+                      : task.recurrence?.frequency === opt.id &&
+                        (!task.recurrence.interval || task.recurrence.interval === 1) &&
+                        (!task.recurrence.weekdays ||
+                          task.recurrence.weekdays.length <= 1);
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => {
+                        if (opt.id === "none") {
+                          onRecurrenceChange(undefined);
+                        } else {
+                          onRecurrenceChange({ frequency: opt.id });
+                        }
+                      }}
+                      className={`rounded py-1 text-[10.5px] font-medium transition-colors ${
+                        active
+                          ? "bg-primary text-primary-foreground"
+                          : "bg-muted/65 text-muted-foreground hover:bg-accent hover:text-foreground"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           </div>,
           document.body
         )}
@@ -987,6 +1068,7 @@ const TaskCardImpl: React.FC<TaskCardProps> = ({
   insertPosition,
   isCollapsed,
   resolvingStatus,
+  locale,
   t,
   actions,
 }) => {
@@ -1022,6 +1104,9 @@ const TaskCardImpl: React.FC<TaskCardProps> = ({
     };
   }, []);
   const isDone = task.status === "done";
+  const recurrenceLabel = task.recurrence
+    ? formatRecurrenceLabel(task.recurrence, locale)
+    : "";
   const showInsertBefore = insertPosition === "before";
   const showInsertAfter = insertPosition === "after";
   const attachments = getTaskAttachments(task);
@@ -1325,6 +1410,14 @@ const TaskCardImpl: React.FC<TaskCardProps> = ({
               </div>
 
               <div className="flex shrink-0 items-center gap-0.5">
+                {minimalMode && task.recurrence && !isRenaming && (
+                  <span
+                    className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] text-primary/85"
+                    title={`${recurrenceLabel}${task.dueDate ? ` · ${task.dueDate}` : ""}`}
+                  >
+                    <Repeat className="h-2.5 w-2.5 shrink-0" />
+                  </span>
+                )}
                 {!isRenaming && (isOverflowing || isExpanded) ? (
                   <button
                     type="button"
@@ -1420,16 +1513,18 @@ const TaskCardImpl: React.FC<TaskCardProps> = ({
             </button>
             <TaskQuickScheduleTrigger
               task={task}
+              locale={locale}
               disabled={isBeingDragged}
               onOpenChange={setScheduleHoverOpen}
               onOpenEditor={() => actions.openTaskEditor(task)}
               onScheduleChange={(d, tm) => actions.setTaskSchedule(task.id, d, tm)}
+              onRecurrenceChange={(rec) => actions.setTaskRecurrence(task.id, rec)}
               className={`rounded p-1 transition-colors hover:bg-accent ${
                 scheduleHoverOpen
                   ? "bg-primary/15 text-primary"
                   : "text-zinc-400 hover:text-foreground"
               }`}
-              title="悬停快捷设置日期 · 点击打开完整弹窗"
+              title="悬停快捷设置日期与重复 · 点击打开完整弹窗"
             >
               <Calendar className="h-3 w-3" />
             </TaskQuickScheduleTrigger>
@@ -1490,33 +1585,49 @@ const TaskCardImpl: React.FC<TaskCardProps> = ({
                 />
               )}
               {showDate &&
-                task.dueDate &&
-                (!hideTodayDateLabel || Boolean(task.startTime)) && (
+                ((task.dueDate &&
+                  (!hideTodayDateLabel || Boolean(task.startTime))) ||
+                  Boolean(task.recurrence)) && (
                   <TaskQuickScheduleTrigger
                     task={task}
+                    locale={locale}
                     disabled={isBeingDragged}
                     onOpenEditor={() => actions.openTaskEditor(task)}
                     onScheduleChange={(d, tm) => actions.setTaskSchedule(task.id, d, tm)}
+                    onRecurrenceChange={(rec) =>
+                      actions.setTaskRecurrence(task.id, rec)
+                    }
                     className="flex items-center gap-1 rounded border border-primary/25 bg-primary/10 px-1.5 py-0.5 font-mono text-[11px] text-primary transition-colors hover:bg-primary/15"
-                    title="悬停快捷改期 · 点击打开详情设置"
+                    title={
+                      task.recurrence
+                        ? `重复：${recurrenceLabel} · 悬停快捷改期或修改重复 · 点击打开详情`
+                        : "悬停快捷改期 · 点击打开详情设置"
+                    }
                   >
-                    {hideTodayDateLabel ? (
-                      <>
-                        <Clock className="h-2.5 w-2.5" />
-                        <span>
-                          {formatTaskTimeRange(task.startTime, task.endTime)}
-                        </span>
-                      </>
-                    ) : (
-                      <>
-                        <Calendar className="h-2.5 w-2.5" />
-                        <span>
-                          {formatShortDate(task.dueDate)}
-                          {task.startTime
-                            ? ` ${formatTaskTimeRange(task.startTime, task.endTime)}`
-                            : ""}
-                        </span>
-                      </>
+                    {task.dueDate &&
+                      (!hideTodayDateLabel ? (
+                        <>
+                          <Calendar className="h-2.5 w-2.5" />
+                          <span>
+                            {formatShortDate(task.dueDate)}
+                            {task.startTime
+                              ? ` ${formatTaskTimeRange(task.startTime, task.endTime)}`
+                              : ""}
+                          </span>
+                        </>
+                      ) : task.startTime ? (
+                        <>
+                          <Clock className="h-2.5 w-2.5" />
+                          <span>
+                            {formatTaskTimeRange(task.startTime, task.endTime)}
+                          </span>
+                        </>
+                      ) : null)}
+                    {task.recurrence && (
+                      <span className="inline-flex items-center gap-0.5 font-sans text-[10.5px]">
+                        <Repeat className="h-2.5 w-2.5 shrink-0" />
+                        <span>{recurrenceLabel}</span>
+                      </span>
                     )}
                     {task.syncToCalendar === true && (
                       <CalendarCheck2
@@ -1601,16 +1712,20 @@ const TaskCardImpl: React.FC<TaskCardProps> = ({
               </button>
               <TaskQuickScheduleTrigger
                 task={task}
+                locale={locale}
                 disabled={isBeingDragged}
                 onOpenChange={setScheduleHoverOpen}
                 onOpenEditor={() => actions.openTaskEditor(task)}
                 onScheduleChange={(d, tm) => actions.setTaskSchedule(task.id, d, tm)}
+                onRecurrenceChange={(rec) =>
+                  actions.setTaskRecurrence(task.id, rec)
+                }
                 className={`rounded p-1 transition-colors hover:bg-white/[0.08] ${
                   scheduleHoverOpen
                     ? "bg-primary/15 text-primary"
                     : "text-zinc-400 hover:text-shiba-300"
                 }`}
-                title="悬停快捷设置日期 · 点击打开完整弹窗"
+                title="悬停快捷设置日期与重复 · 点击打开完整弹窗"
               >
                 <Calendar className="h-3 w-3" />
               </TaskQuickScheduleTrigger>

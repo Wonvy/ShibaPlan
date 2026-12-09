@@ -27,8 +27,15 @@ import {
   EffortSize,
   TaskItem,
   TaskPriorityColor,
+  TaskRecurrence,
   WorkspaceData,
 } from "../types";
+import {
+  applyTaskToggleDone,
+  doesTaskOccurOnDate,
+  hasRecurrenceInRange,
+  normalizeRecurrence,
+} from "../lib/recurrence";
 import {
   FolderEntry,
   inspectPath,
@@ -56,6 +63,7 @@ import {
   isOsFileDrag,
   mergeTaskAttachments,
   startResolveDroppedOsItems,
+  stripLegacyFolderTokens,
 } from "./kanban/dropUtils";
 import { TaskCardActions } from "./kanban/TaskCard";
 import { KanbanColumn, KanbanColumnActions } from "./kanban/KanbanColumn";
@@ -74,6 +82,7 @@ import {
 interface KanbanBoardProps {
   workspace: WorkspaceData;
   onUpdate: (next: WorkspaceData) => void;
+  onNotify?: (msg: string) => void;
 }
 
 const EMPTY_TASKS: TaskItem[] = [];
@@ -81,6 +90,7 @@ const EMPTY_TASKS: TaskItem[] = [];
 export const KanbanBoard: React.FC<KanbanBoardProps> = ({
   workspace,
   onUpdate,
+  onNotify,
 }) => {
   const { t, locale } = useI18n();
   const stableT = useStableCallback(t);
@@ -93,6 +103,8 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
   workspaceRef.current = workspace;
   const onUpdateRef = useRef(onUpdate);
   onUpdateRef.current = onUpdate;
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
 
   // Freeform Canvas Pan & Zoom state
   const canvasRef = useRef<HTMLDivElement | null>(null);
@@ -464,7 +476,7 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
       setColContextMenu(null);
       const menuW = 228;
       const menuH =
-        menu.kind === "card" ? (menu.linkUrl ? 480 : 450) : 250;
+        menu.kind === "card" ? (menu.linkUrl ? 536 : 506) : 250;
       const x = Math.min(e.clientX, window.innerWidth - menuW - 12);
       const y = Math.min(e.clientY, window.innerHeight - menuH - 12);
       setAreaContextMenu({ ...menu, x, y });
@@ -480,6 +492,8 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
       status: "todo",
       actualMinutes: 0,
       completedAt: undefined,
+      recurrenceParentId: undefined,
+      completedCount: undefined,
       createdAt: new Date().toISOString(),
     };
     const idx = ws.tasks.findIndex((item) => item.id === task.id);
@@ -1319,6 +1333,9 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
   // Drag & Drop state
   const [dragTaskId, setDragTaskId] = useState<string | null>(null);
   const [dragOverColId, setDragOverColId] = useState<string | null>(null);
+  const [dragOverNewColZone, setDragOverNewColZone] = useState<
+    "area" | "toolbar" | null
+  >(null);
   const [isOsFileDragOver, setIsOsFileDragOver] = useState(false);
   const [dragOverSlot, setDragOverSlot] = useState<{
     taskId: string;
@@ -1763,6 +1780,7 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
         dueDate: fields.dueDate || (isScheduleTarget ? defaultScheduleDate : undefined),
         startTime: fields.startTime,
         endTime: fields.endTime,
+        recurrence: fields.recurrence,
         syncToCalendar: fields.syncToCalendar,
         imagePreview: fields.imagePreview,
         attachments: fields.attachments,
@@ -1796,6 +1814,7 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
               dueDate: fields.dueDate,
               startTime: fields.startTime,
               endTime: fields.endTime,
+              recurrence: fields.recurrence,
               syncToCalendar: fields.syncToCalendar,
               imagePreview: fields.imagePreview,
               attachments: fields.attachments,
@@ -1995,9 +2014,12 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
 
     for (const task of workspace.tasks) {
       if (!task.dueDate) continue;
-      if (task.dueDate === today) {
+      if (doesTaskOccurOnDate(task, today)) {
         todayList.push(task);
-      } else if (task.dueDate >= weekStart && task.dueDate <= weekEnd) {
+      } else if (
+        (task.dueDate >= weekStart && task.dueDate <= weekEnd) ||
+        hasRecurrenceInRange(task, weekStart, weekEnd)
+      ) {
         weekList.push(task);
       }
     }
@@ -2129,16 +2151,28 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
       elapsedSeconds > 10 ? Math.max(1, Math.round(elapsedSeconds / 60)) : 0;
     const now = new Date().toISOString();
 
-    const updatedTasks = ws.tasks.map((t) =>
-      t.id === task.id
-        ? {
-            ...t,
-            actualMinutes: t.actualMinutes + addedMinutes,
-            status: markDone ? ("done" as const) : t.status,
-            completedAt: markDone ? now : t.completedAt,
-          }
-        : t
-    );
+    let updatedTasks: TaskItem[];
+    let advancedTo: string | undefined;
+    let finishedSeries = false;
+
+    if (markDone) {
+      const res = applyTaskToggleDone(ws.tasks, task.id, {
+        addedMinutes,
+        nowIso: now,
+      });
+      updatedTasks = res.tasks;
+      advancedTo = res.advancedTo;
+      finishedSeries = Boolean(res.finishedSeries);
+    } else {
+      updatedTasks = ws.tasks.map((t) =>
+        t.id === task.id
+          ? {
+              ...t,
+              actualMinutes: t.actualMinutes + addedMinutes,
+            }
+          : t
+      );
+    }
 
     const nextLogs =
       addedMinutes > 0
@@ -2162,6 +2196,18 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
       tasks: updatedTasks,
       focusLogs: nextLogs,
     });
+    if (advancedTo) {
+      onNotifyRef.current?.(
+        stableT("recurrence.completedNext", {
+          title: task.title,
+          date: advancedTo,
+        })
+      );
+    } else if (finishedSeries) {
+      onNotifyRef.current?.(
+        stableT("recurrence.completedSeries", { title: task.title })
+      );
+    }
     setElapsedSeconds(0);
     setIsRunning(false);
     if (markDone) setActiveTaskId(null);
@@ -2195,19 +2241,23 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
       return;
     }
     const ws = workspaceRef.current;
-    const nextDone = task.status !== "done";
+    const res = applyTaskToggleDone(ws.tasks, task.id);
     onUpdateRef.current({
       ...ws,
-      tasks: ws.tasks.map((t) =>
-        t.id === task.id
-          ? {
-              ...t,
-              status: nextDone ? "done" : "todo",
-              completedAt: nextDone ? new Date().toISOString() : undefined,
-            }
-          : t
-      ),
+      tasks: res.tasks,
     });
+    if (res.advancedTo) {
+      onNotifyRef.current?.(
+        stableT("recurrence.completedNext", {
+          title: task.title,
+          date: res.advancedTo,
+        })
+      );
+    } else if (res.finishedSeries) {
+      onNotifyRef.current?.(
+        stableT("recurrence.completedSeries", { title: task.title })
+      );
+    }
   });
 
   const toggleStar = useStableCallback((task: TaskItem) => {
@@ -2281,6 +2331,26 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
                 ...t,
                 dueDate: dueDate || undefined,
                 startTime: startTime || undefined,
+                recurrence: dueDate ? t.recurrence : undefined,
+              }
+            : t
+        ),
+      });
+    }
+  );
+
+  const setTaskRecurrence = useStableCallback(
+    (taskId: string, recurrence?: TaskRecurrence) => {
+      const ws = workspaceRef.current;
+      const normalized = normalizeRecurrence(recurrence);
+      onUpdateRef.current({
+        ...ws,
+        tasks: ws.tasks.map((t) =>
+          t.id === taskId
+            ? {
+                ...t,
+                dueDate: normalized ? t.dueDate || getLocalTodayStr() : t.dueDate,
+                recurrence: normalized,
               }
             : t
         ),
@@ -2754,8 +2824,179 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
   const cardDragEnd = useCallback(() => {
     setDragTaskId(null);
     setDragOverColId(null);
+    setDragOverNewColZone(null);
     setDragOverSlot(null);
   }, []);
+
+  const isCardOrIdeaDrag = useCallback(
+    (e: React.DragEvent) => {
+      if (
+        dragColIdRef.current ||
+        e.dataTransfer.types.includes("application/x-shibaplan-column")
+      ) {
+        return false;
+      }
+      return (
+        Boolean(dragTaskId) ||
+        e.dataTransfer.types.includes("application/x-shibaplan-task") ||
+        e.dataTransfer.types.includes("application/x-shibaplan-idea")
+      );
+    },
+    [dragTaskId]
+  );
+
+  const handleNewColumnDragOver = useCallback(
+    (e: React.DragEvent, zone: "area" | "toolbar") => {
+      if (!isCardOrIdeaDrag(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.dataTransfer.dropEffect = "move";
+      setDragOverColId(null);
+      setDragOverSlot(null);
+      setDragOverNewColZone((prev) => (prev === zone ? prev : zone));
+    },
+    [isCardOrIdeaDrag]
+  );
+
+  const handleNewColumnDragLeave = useCallback(
+    (e: React.DragEvent<HTMLElement>, zone: "area" | "toolbar") => {
+      if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+      setDragOverNewColZone((prev) => (prev === zone ? null : prev));
+    },
+    []
+  );
+
+  const handleDropToNewColumn = useStableCallback((e: React.DragEvent) => {
+    if (
+      dragColIdRef.current ||
+      e.dataTransfer.types.includes("application/x-shibaplan-column")
+    ) {
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    setDragOverNewColZone(null);
+    setDragOverColId(null);
+    setDragOverSlot(null);
+
+    const ws = workspaceRef.current;
+    const nextColor =
+      COLUMN_COLORS[ws.columns.length % COLUMN_COLORS.length];
+
+    // 1. Idea card dragged from IdeaRiver -> create new column & move converted task into it
+    const draggedIdeaId = e.dataTransfer.getData(
+      "application/x-shibaplan-idea"
+    );
+    if (draggedIdeaId) {
+      const idea = ws.ideas.find((i) => i.id === draggedIdeaId);
+      if (idea) {
+        const now = new Date().toISOString();
+        const lines = idea.content
+          .split(/\r?\n/)
+          .filter((l) => l.trim().length > 0);
+        const title = (lines[0] ?? idea.content).slice(0, 80) || "截图灵感";
+        const newCol: BoardColumn = {
+          id: uid("col"),
+          title,
+          color: nextColor,
+        };
+        const newTask: TaskItem = {
+          id: uid("task"),
+          title,
+          notes: lines.length > 1 ? idea.content : undefined,
+          columnId: newCol.id,
+          importance: 2,
+          effort: "S",
+          estimatedMinutes: EFFORT_MINUTES.S,
+          actualMinutes: 0,
+          status: "todo",
+          imagePreview: idea.imagePreview,
+          imagePath: idea.imagePath,
+          createdAt: now,
+          sourceIdeaId: idea.id,
+        };
+        onUpdateRef.current({
+          ...ws,
+          columns: [...ws.columns, newCol],
+          tasks: [newTask, ...ws.tasks],
+          ideas: ws.ideas.filter((i) => i.id !== idea.id),
+          trashedIdeas: [
+            {
+              ...idea,
+              convertedTaskId: newTask.id,
+              deletedAt: now,
+              reason: "used",
+            },
+            ...ws.trashedIdeas,
+          ],
+        });
+        setNewColColor(
+          COLUMN_COLORS[(ws.columns.length + 1) % COLUMN_COLORS.length]
+        );
+        requestAnimationFrame(() => {
+          const el = canvasRef.current;
+          if (el && layoutMode === "row") {
+            el.scrollTo({ left: el.scrollWidth, behavior: "smooth" });
+          }
+        });
+      }
+      setDragTaskId(null);
+      return;
+    }
+
+    // 2. Internal Kanban task card(s) -> promote into a new independent column
+    const activeDragId =
+      dragTaskId || e.dataTransfer.getData("application/x-shibaplan-task");
+    if (!activeDragId) return;
+    const dragged = ws.tasks.find((t) => t.id === activeDragId);
+    if (!dragged) {
+      setDragTaskId(null);
+      return;
+    }
+
+    const colTitle =
+      stripLegacyFolderTokens(dragged.title).trim() ||
+      dragged.title.trim() ||
+      stableT("kanban.newColumn");
+
+    const newCol: BoardColumn = {
+      id: uid("col"),
+      title: colTitle,
+      color: nextColor,
+    };
+
+    const selectedSet = new Set(selectedTaskIds);
+    const movingIds =
+      selectedSet.has(activeDragId) && selectedSet.size > 1
+        ? selectedSet
+        : new Set([activeDragId]);
+
+    const movingTasks = ws.tasks
+      .filter((t) => movingIds.has(t.id))
+      .map((t) => ({
+        ...t,
+        columnId: newCol.id,
+        groupId: undefined,
+      }));
+    const remaining = ws.tasks.filter((t) => !movingIds.has(t.id));
+
+    onUpdateRef.current({
+      ...ws,
+      columns: [...ws.columns, newCol],
+      tasks: [...remaining, ...movingTasks],
+    });
+    setNewColColor(
+      COLUMN_COLORS[(ws.columns.length + 1) % COLUMN_COLORS.length]
+    );
+    setDragTaskId(null);
+
+    requestAnimationFrame(() => {
+      const el = canvasRef.current;
+      if (el && layoutMode === "row") {
+        el.scrollTo({ left: el.scrollWidth, behavior: "smooth" });
+      }
+    });
+  });
 
   const cardDragOver = useCallback(
     (e: React.DragEvent<HTMLDivElement>, colId: string, taskId: string) => {
@@ -2820,6 +3061,7 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
       cycleEffort,
       setEstimatedMinutes,
       setTaskSchedule,
+      setTaskRecurrence,
       openTaskEditor,
       startRename: startRenameTask,
       commitRename: commitRenameTask,
@@ -2845,6 +3087,7 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
       cycleEffort,
       setEstimatedMinutes,
       setTaskSchedule,
+      setTaskRecurrence,
       openTaskEditor,
       startRenameTask,
       commitRenameTask,
@@ -3392,11 +3635,26 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
 
             <button
               onClick={() => setCreatingCol(true)}
-              className="flex h-7 items-center gap-1 rounded-md border border-border bg-secondary/75 px-2.5 text-xs font-medium text-secondary-foreground transition-colors hover:bg-accent hover:text-foreground"
-              title={t("kanban.newColumn")}
+              onDragOver={(e) => handleNewColumnDragOver(e, "toolbar")}
+              onDragLeave={(e) => handleNewColumnDragLeave(e, "toolbar")}
+              onDrop={handleDropToNewColumn}
+              className={`flex h-7 items-center gap-1 rounded-md border px-2.5 text-xs font-medium transition-colors ${
+                dragOverNewColZone === "toolbar"
+                  ? "border-primary bg-primary/15 text-primary shadow-sm"
+                  : "border-border bg-secondary/75 text-secondary-foreground hover:bg-accent hover:text-foreground"
+              }`}
+              title={
+                dragOverNewColZone === "toolbar"
+                  ? t("kanban.dropToNewColumn")
+                  : t("kanban.newColumn")
+              }
             >
               <Plus className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">{t("kanban.newColumn")}</span>
+              <span className="hidden sm:inline">
+                {dragOverNewColZone === "toolbar"
+                  ? t("kanban.dropToNewColumn")
+                  : t("kanban.newColumn")}
+              </span>
             </button>
           </div>
         )}
@@ -3743,15 +4001,56 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
                 </button>
               </form>
             ) : (
-              layoutMode === "row" && (
-                <button
-                  onClick={() => setCreatingCol(true)}
-                  className="flex h-28 w-56 shrink-0 flex-col items-center justify-center gap-1.5 rounded-lg border border-dashed border-border text-xs text-muted-foreground transition-colors hover:border-foreground/20 hover:bg-surface/60 hover:text-foreground"
-                >
-                  <Plus className="h-4 w-4" />
-                  {t("kanban.newColumn")}
-                </button>
-              )
+              layoutMode === "row" &&
+              (() => {
+                const isOverArea = dragOverNewColZone === "area";
+                const isDraggingCard = Boolean(dragTaskId);
+                const draggedTask = dragTaskId
+                  ? workspace.tasks.find((item) => item.id === dragTaskId)
+                  : null;
+                const draggedCount =
+                  dragTaskId &&
+                  selectedTaskIds.includes(dragTaskId) &&
+                  selectedTaskIds.length > 1
+                    ? selectedTaskIds.length
+                    : 1;
+                return (
+                  <button
+                    type="button"
+                    onClick={() => setCreatingCol(true)}
+                    onDragOver={(e) => handleNewColumnDragOver(e, "area")}
+                    onDragLeave={(e) => handleNewColumnDragLeave(e, "area")}
+                    onDrop={handleDropToNewColumn}
+                    className={`flex w-56 shrink-0 flex-col items-center justify-center gap-1.5 rounded-lg border border-dashed px-3 text-center text-xs transition-all ${
+                      isOverArea
+                        ? "h-full min-h-28 border-primary bg-primary/10 text-primary shadow-card-hover"
+                        : isDraggingCard
+                        ? "h-full min-h-28 border-primary/40 bg-primary/[0.04] text-muted-foreground hover:border-primary/60 hover:text-foreground"
+                        : "h-28 border-border text-muted-foreground hover:border-foreground/20 hover:bg-surface/60 hover:text-foreground"
+                    }`}
+                  >
+                    <Plus
+                      className={`h-4 w-4 transition-transform ${
+                        isOverArea ? "scale-110" : ""
+                      }`}
+                    />
+                    <span className="font-medium">
+                      {isOverArea
+                        ? t("kanban.dropToNewColumn")
+                        : isDraggingCard
+                        ? t("kanban.dropToNewColumnHint")
+                        : t("kanban.newColumn")}
+                    </span>
+                    {isOverArea && draggedTask && (
+                      <span className="max-w-full truncate rounded bg-primary/15 px-2 py-0.5 text-[11px] font-medium text-primary">
+                        {stripLegacyFolderTokens(draggedTask.title).trim() ||
+                          draggedTask.title}
+                        {draggedCount > 1 ? ` (+${draggedCount - 1})` : ""}
+                      </span>
+                    )}
+                  </button>
+                );
+              })()
             )}
           </div>
 
@@ -3865,6 +4164,7 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
           startFocus={handleStartFocus}
           toggleStar={toggleStar}
           setTaskPriorityColor={setTaskPriorityColor}
+          setTaskRecurrence={setTaskRecurrence}
           toggleDone={toggleDone}
           duplicateTask={duplicateTask}
           moveTaskToRiver={moveTaskToRiver}

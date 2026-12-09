@@ -51,6 +51,8 @@ pub struct CalendarSyncEventInput {
     pub completed: bool,
     #[serde(default)]
     pub source_kind: String, // "task" | "memo"
+    #[serde(default)]
+    pub rrule: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1002,6 +1004,13 @@ pub fn build_single_event_ics(event: &CalendarSyncEventInput, dtstamp: &str) -> 
         );
     }
 
+    if let Some(ref rrule) = event.rrule {
+        let trimmed = rrule.trim();
+        if !trimmed.is_empty() {
+            push_ics_line(&mut stable, &format!("RRULE:{}", trimmed));
+        }
+    }
+
     if let Some(ref desc) = event.description {
         let trimmed = desc.trim();
         if !trimmed.is_empty() {
@@ -1733,6 +1742,7 @@ pub fn sync_events_impl(
                     category: None,
                     completed: false,
                     source_kind: "task".to_string(),
+                    rrule: None,
                 };
                 let hash = build_single_event_ics(&synthetic, &dtstamp)
                     .map(|(s, _)| fnv1a_hex(&s))

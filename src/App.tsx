@@ -1132,7 +1132,11 @@ const MainWorkspace: React.FC<MainWorkspaceProps> = ({
                   onNotify={onNotify}
                 />
               ) : view === "kanban" ? (
-                <KanbanBoard workspace={workspace} onUpdate={onUpdate} />
+                <KanbanBoard
+                  workspace={workspace}
+                  onUpdate={onUpdate}
+                  onNotify={onNotify}
+                />
               ) : view === "memos" ? (
                 <MemosView
                   workspace={workspace}

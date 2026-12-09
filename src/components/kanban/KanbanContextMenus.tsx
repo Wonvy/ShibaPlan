@@ -20,6 +20,7 @@ import {
   Pin,
   Play,
   Plus,
+  Repeat,
   RotateCcw,
   Rows3,
   Scan,
@@ -32,9 +33,12 @@ import {
 import {
   BoardColumn,
   ColumnDisplayOptions,
+  RecurrenceFrequency,
   TaskItem,
   TaskPriorityColor,
+  TaskRecurrence,
 } from "../../types";
+import { formatRecurrenceLabel } from "../../lib/recurrence";
 import { useI18n } from "../../lib/i18n";
 import {
   AreaMenuState,
@@ -69,6 +73,10 @@ export interface AreaContextMenuProps {
   setTaskPriorityColor: (
     task: TaskItem,
     color: TaskPriorityColor | undefined
+  ) => void;
+  setTaskRecurrence: (
+    taskId: string,
+    recurrence: TaskRecurrence | undefined
   ) => void;
   toggleDone: (task: TaskItem) => void;
   duplicateTask: (task: TaskItem) => void;
@@ -114,6 +122,7 @@ export const AreaContextMenu: React.FC<AreaContextMenuProps> = ({
   startFocus,
   toggleStar,
   setTaskPriorityColor,
+  setTaskRecurrence,
   toggleDone,
   duplicateTask,
   moveTaskToRiver,
@@ -140,7 +149,7 @@ export const AreaContextMenu: React.FC<AreaContextMenuProps> = ({
   fitCanvasToScreen,
   resetCanvasView,
 }) => {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
 
   return (
     <div
@@ -342,6 +351,64 @@ export const AreaContextMenu: React.FC<AreaContextMenuProps> = ({
                           className={`h-2 w-2 shrink-0 rounded-full ${opt.dotClass}`}
                         />
                         <span>{opt.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="my-1 border-t border-white/[0.06]" />
+
+              <div className="px-1 py-1">
+                <div className="mb-1 flex items-center justify-between px-1 text-[10.5px] text-muted-foreground">
+                  <span className="flex items-center gap-1">
+                    <Repeat
+                      className={`h-3 w-3 ${
+                        ctxTask.recurrence ? "text-primary" : "text-zinc-400"
+                      }`}
+                    />
+                    <span>{t("recurrence.label")}</span>
+                  </span>
+                  {ctxTask.recurrence && (
+                    <span className="truncate font-mono text-[10px] text-primary">
+                      {formatRecurrenceLabel(ctxTask.recurrence, locale)}
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-5 gap-1">
+                  {(
+                    [
+                      { id: "none", label: t("recurrence.none") },
+                      { id: "daily", label: t("recurrence.daily") },
+                      { id: "weekdays", label: t("recurrence.weekdays") },
+                      { id: "weekly", label: t("recurrence.weekly") },
+                      { id: "monthly", label: t("recurrence.monthly") },
+                    ] as { id: "none" | RecurrenceFrequency; label: string }[]
+                  ).map((opt) => {
+                    const active =
+                      opt.id === "none"
+                        ? !ctxTask.recurrence
+                        : ctxTask.recurrence?.frequency === opt.id &&
+                          (!ctxTask.recurrence.interval ||
+                            ctxTask.recurrence.interval === 1);
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          setTaskRecurrence(
+                            ctxTask.id,
+                            opt.id === "none" ? undefined : { frequency: opt.id }
+                          );
+                          close();
+                        }}
+                        className={`rounded-md border px-0.5 py-1 text-[10.5px] font-medium transition-colors ${
+                          active
+                            ? "border-primary/50 bg-primary/15 text-primary"
+                            : "border-transparent bg-secondary/45 text-muted-foreground hover:bg-accent hover:text-foreground"
+                        }`}
+                      >
+                        {opt.id === "none" ? "无" : opt.label}
                       </button>
                     );
                   })}
