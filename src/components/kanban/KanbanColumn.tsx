@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   ArrowLeft,
@@ -24,6 +24,7 @@ import { FolderEntry } from "../../lib/storage";
 import { InsertPosition, TranslateFn } from "./constants";
 import { DropResolveProgress } from "./dropUtils";
 import { TaskCard, TaskCardActions } from "./TaskCard";
+import { ARCHIVE_CATCH_EVENT } from "./CardFoldArchiveOverlay";
 
 /** Referentially stable column-level callbacks. */
 export interface KanbanColumnActions {
@@ -362,10 +363,36 @@ const KanbanColumnImpl: React.FC<KanbanColumnProps> = ({
   const showWeekTab = col.display?.showWeekTab ?? true;
   const activeScheduleTab = showWeekTab ? scheduleTab : "today";
   const [showArchive, setShowArchive] = useState(false);
+  const [archiveCatchTick, setArchiveCatchTick] = useState(0);
+  const [archiveCatching, setArchiveCatching] = useState(false);
+  const catchTimerRef = useRef<number | null>(null);
   const [archiveHoverPos, setArchiveHoverPos] = useState<{
     left: number;
     bottom: number;
   } | null>(null);
+
+  useEffect(() => {
+    const onCatch = (e: Event) => {
+      const detail = (e as CustomEvent<{ colId?: string }>).detail;
+      if (detail?.colId !== col.id) return;
+      setArchiveCatchTick((n) => n + 1);
+      setArchiveCatching(true);
+      if (catchTimerRef.current !== null) {
+        window.clearTimeout(catchTimerRef.current);
+      }
+      catchTimerRef.current = window.setTimeout(() => {
+        catchTimerRef.current = null;
+        setArchiveCatching(false);
+      }, 680);
+    };
+    window.addEventListener(ARCHIVE_CATCH_EVENT, onCatch);
+    return () => {
+      window.removeEventListener(ARCHIVE_CATCH_EVENT, onCatch);
+      if (catchTimerRef.current !== null) {
+        window.clearTimeout(catchTimerRef.current);
+      }
+    };
+  }, [col.id]);
 
   const effectiveTasks = isScheduleColumn
     ? activeScheduleTab === "week"
@@ -1178,6 +1205,7 @@ const KanbanColumnImpl: React.FC<KanbanColumnProps> = ({
         {/* Bottom-Right Archive Icon Trigger */}
         <button
           type="button"
+          data-archive-trigger-col={col.id}
           onClick={(e) => {
             e.stopPropagation();
             setArchiveHoverPos(null);
@@ -1197,18 +1225,33 @@ const KanbanColumnImpl: React.FC<KanbanColumnProps> = ({
           }}
           onMouseLeave={() => setArchiveHoverPos(null)}
           className={`absolute bottom-1.5 right-1.5 z-20 flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] transition-all duration-150 ${
-            showArchive
+            archiveCatching
+              ? "bg-primary/20 text-primary opacity-100 ring-1 ring-primary/45 shadow-sm"
+              : showArchive
               ? "bg-accent/85 text-foreground opacity-100"
               : "bg-transparent text-muted-foreground/45 opacity-0 group-hover/boardcol:opacity-100 hover:bg-accent/55 hover:text-muted-foreground"
           }`}
           title={showArchive ? "返回看板任务" : "查看已归档任务"}
         >
-          <History className="h-3.5 w-3.5" />
-          {archivedTasks.length > 0 && (
-            <span className="font-mono text-[10px] leading-none">
-              {archivedTasks.length}
-            </span>
+          {archiveCatching && (
+            <span
+              key={`ring-${archiveCatchTick}`}
+              className="archive-catch-ring pointer-events-none absolute inset-0 rounded-md border border-primary/70"
+            />
           )}
+          <span
+            key={archiveCatching ? `bounce-${archiveCatchTick}` : "idle"}
+            className={`relative z-10 flex items-center gap-1 ${
+              archiveCatching ? "archive-catch-bounce" : ""
+            }`}
+          >
+            <History className="h-3.5 w-3.5" />
+            {archivedTasks.length > 0 && (
+              <span className="font-mono text-[10px] leading-none">
+                {archivedTasks.length}
+              </span>
+            )}
+          </span>
         </button>
 
         {/* Hover Preview of Recently Archived Tasks */}

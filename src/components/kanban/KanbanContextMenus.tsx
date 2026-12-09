@@ -78,7 +78,7 @@ export interface AreaContextMenuProps {
     taskId: string,
     recurrence: TaskRecurrence | undefined
   ) => void;
-  toggleDone: (task: TaskItem) => void;
+  toggleDone: (task: TaskItem, sourceColId?: string) => void;
   duplicateTask: (task: TaskItem) => void;
   moveTaskToRiver: (task: TaskItem) => void;
   requestDeleteTask: (task: TaskItem) => void;
@@ -296,7 +296,7 @@ export const AreaContextMenu: React.FC<AreaContextMenuProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  toggleDone(ctxTask);
+                  toggleDone(ctxTask, menu.colId);
                   close();
                 }}
                 className={itemCls}

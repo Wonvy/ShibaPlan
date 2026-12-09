@@ -78,6 +78,11 @@ import {
   AreaContextMenu,
   ColumnContextMenu,
 } from "./kanban/KanbanContextMenus";
+import {
+  CardFoldArchiveOverlay,
+  CardFoldFlight,
+} from "./kanban/CardFoldArchiveOverlay";
+import { playPaperArchiveSound } from "../lib/soundEffects";
 
 interface KanbanBoardProps {
   workspace: WorkspaceData;
@@ -97,6 +102,85 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
   const [boardTab, setBoardTab] = useState<"all" | "done">("all");
   const [layoutMode, setLayoutMode] = useState<"row" | "canvas">("row");
   const [scheduleTab, setScheduleTab] = useState<"today" | "week">("today");
+  const [foldFlights, setFoldFlights] = useState<CardFoldFlight[]>([]);
+
+  const handleFinishFoldFlight = useCallback((flightId: string) => {
+    setFoldFlights((prev) => prev.filter((f) => f.id !== flightId));
+  }, []);
+
+  const triggerCardFoldArchive = useCallback(
+    (task: TaskItem, sourceColId?: string) => {
+      if (typeof document === "undefined") return;
+      playPaperArchiveSound(475);
+
+      const targetColId = sourceColId || task.columnId;
+      const escId = (v: string) =>
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(v)
+          : v.replace(/["\\]/g, "\\$&");
+
+      const cardEl =
+        (document.querySelector(
+          `[data-kanban-card-id="${escId(task.id)}"][data-kanban-col-id="${escId(
+            targetColId
+          )}"]`
+        ) as HTMLElement | null) ??
+        (document.querySelector(
+          `[data-kanban-card-id="${escId(task.id)}"]`
+        ) as HTMLElement | null);
+
+      if (!cardEl) return;
+
+      const startRectDom = cardEl.getBoundingClientRect();
+      if (startRectDom.width <= 0 || startRectDom.height <= 0) return;
+
+      const resolvedColId =
+        cardEl.getAttribute("data-kanban-col-id") || targetColId;
+      const archiveEl =
+        (document.querySelector(
+          `[data-archive-trigger-col="${escId(resolvedColId)}"]`
+        ) as HTMLElement | null) ??
+        (document.querySelector(
+          `[data-archive-trigger-col="${escId(task.columnId)}"]`
+        ) as HTMLElement | null);
+
+      let targetPoint: { x: number; y: number };
+      if (archiveEl) {
+        const tRect = archiveEl.getBoundingClientRect();
+        targetPoint = {
+          x: tRect.left + tRect.width / 2,
+          y: tRect.top + tRect.height / 2,
+        };
+      } else {
+        const colEl = columnRefs.current.get(resolvedColId);
+        if (colEl) {
+          const cRect = colEl.getBoundingClientRect();
+          targetPoint = { x: cRect.right - 18, y: cRect.bottom - 18 };
+        } else {
+          targetPoint = {
+            x: window.innerWidth - 32,
+            y: window.innerHeight - 36,
+          };
+        }
+      }
+
+      const displayTitle = stripLegacyFolderTokens(task.title) || task.title;
+      const flight: CardFoldFlight = {
+        id: uid("fold"),
+        title: displayTitle,
+        colId: resolvedColId,
+        startRect: {
+          left: startRectDom.left,
+          top: startRectDom.top,
+          width: startRectDom.width,
+          height: startRectDom.height,
+        },
+        targetPoint,
+      };
+      setFoldFlights((prev) => [...prev, flight]);
+    },
+    []
+  );
 
   // Keep latest workspace & onUpdate in refs so callbacks stay referentially stable
   const workspaceRef = useRef(workspace);
@@ -2145,13 +2229,18 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
     setAddingTaskGroupId(null);
   });
 
-  const commitFocus = useStableCallback((task: TaskItem, markDone: boolean) => {
-    const ws = workspaceRef.current;
-    const addedMinutes =
-      elapsedSeconds > 10 ? Math.max(1, Math.round(elapsedSeconds / 60)) : 0;
-    const now = new Date().toISOString();
+  const commitFocus = useStableCallback(
+    (task: TaskItem, markDone: boolean, sourceColId?: string) => {
+      const ws = workspaceRef.current;
+      const addedMinutes =
+        elapsedSeconds > 10 ? Math.max(1, Math.round(elapsedSeconds / 60)) : 0;
+      const now = new Date().toISOString();
 
-    let updatedTasks: TaskItem[];
+      if (markDone && task.status !== "done") {
+        triggerCardFoldArchive(task, sourceColId);
+      }
+
+      let updatedTasks: TaskItem[];
     let advancedTo: string | undefined;
     let finishedSeries = false;
 
@@ -2235,30 +2324,35 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
     }
   });
 
-  const toggleDone = useStableCallback((task: TaskItem) => {
-    if (activeTaskId === task.id && task.status !== "done") {
-      commitFocus(task, true);
-      return;
+  const toggleDone = useStableCallback(
+    (task: TaskItem, sourceColId?: string) => {
+      if (activeTaskId === task.id && task.status !== "done") {
+        commitFocus(task, true, sourceColId);
+        return;
+      }
+      if (task.status !== "done") {
+        triggerCardFoldArchive(task, sourceColId);
+      }
+      const ws = workspaceRef.current;
+      const res = applyTaskToggleDone(ws.tasks, task.id);
+      onUpdateRef.current({
+        ...ws,
+        tasks: res.tasks,
+      });
+      if (res.advancedTo) {
+        onNotifyRef.current?.(
+          stableT("recurrence.completedNext", {
+            title: task.title,
+            date: res.advancedTo,
+          })
+        );
+      } else if (res.finishedSeries) {
+        onNotifyRef.current?.(
+          stableT("recurrence.completedSeries", { title: task.title })
+        );
+      }
     }
-    const ws = workspaceRef.current;
-    const res = applyTaskToggleDone(ws.tasks, task.id);
-    onUpdateRef.current({
-      ...ws,
-      tasks: res.tasks,
-    });
-    if (res.advancedTo) {
-      onNotifyRef.current?.(
-        stableT("recurrence.completedNext", {
-          title: task.title,
-          date: res.advancedTo,
-        })
-      );
-    } else if (res.finishedSeries) {
-      onNotifyRef.current?.(
-        stableT("recurrence.completedSeries", { title: task.title })
-      );
-    }
-  });
+  );
 
   const toggleStar = useStableCallback((task: TaskItem) => {
     const ws = workspaceRef.current;
@@ -4250,6 +4344,12 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
         taskCount={confirmDeleteColTaskCount}
         onCancel={() => setConfirmDeleteCol(null)}
         onConfirm={(col) => handleDeleteColumn(col.id)}
+      />
+
+      {/* Paper-Fold & Toss-to-Archive Animation Overlay */}
+      <CardFoldArchiveOverlay
+        flights={foldFlights}
+        onFinishFlight={handleFinishFoldFlight}
       />
 
       {/* Card Time & Detail Editor Modal (Edit or Create) */}

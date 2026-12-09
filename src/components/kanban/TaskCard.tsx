@@ -63,7 +63,7 @@ export interface TaskCardActions {
     colId: string,
     taskId: string
   ) => void;
-  toggleDone: (task: TaskItem) => void;
+  toggleDone: (task: TaskItem, sourceColId?: string) => void;
   toggleFolderExpand: (folderPath: string, cachedFiles?: FolderEntry[]) => void;
   toggleCardCollapse: (taskId: string) => void;
   loadFolder: (folderPath: string) => void;
@@ -1214,6 +1214,8 @@ const TaskCardImpl: React.FC<TaskCardProps> = ({
       )}
       <div
         ref={cardElRef}
+        data-kanban-card-id={task.id}
+        data-kanban-col-id={colId}
         draggable={!isRenaming && !isEffortPressed && !scheduleHoverOpen}
         onMouseEnter={scheduleHoverPreview}
         onMouseLeave={clearHoverPreview}
@@ -1315,7 +1317,7 @@ const TaskCardImpl: React.FC<TaskCardProps> = ({
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
-                actions.toggleDone(task);
+                actions.toggleDone(task, colId);
               }}
               className={`mt-0.5 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[4px] border transition-colors ${
                 isDone
