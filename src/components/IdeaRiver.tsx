@@ -12,6 +12,7 @@ import {
   Pause,
   Play,
   Plus,
+  RefreshCw,
   Trash2,
   Waves,
 } from "lucide-react";
@@ -49,6 +50,7 @@ import {
 import { IdeaLane } from "./idea-river/IdeaLane";
 import { IdeaListRow } from "./idea-river/IdeaListRow";
 import { HoverPreview } from "./idea-river/HoverPreview";
+import { RiverWeatherCanvas } from "./idea-river/RiverWeatherCanvas";
 import { IdeaEditorDialog } from "./idea-river/IdeaEditorDialog";
 import { IdeaDetailDialog } from "./idea-river/IdeaDetailDialog";
 import { TrashDialog } from "./idea-river/TrashDialog";
@@ -127,6 +129,14 @@ export const IdeaRiver: React.FC<IdeaRiverProps> = ({
   const [liveWeather, setLiveWeather] = useState<IdeaWeather | null>(() =>
     getCachedWeatherSync()
   );
+  const [weatherPreview, setWeatherPreview] = useState<IdeaWeather | null>(null);
+  const [weatherRefreshing, setWeatherRefreshing] = useState(false);
+  const [weatherMenuPos, setWeatherMenuPos] = useState<{
+    left: number;
+    bottom: number;
+  } | null>(null);
+  const listContainerRef = useRef<HTMLDivElement | null>(null);
+  const activeWeather = weatherPreview ?? liveWeather;
 
   // Header info pill display preferences (right-click checkboxes)
   type InfoDisplayPrefs = {
@@ -167,8 +177,11 @@ export const IdeaRiver: React.FC<IdeaRiverProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!infoMenuPos) return;
-    const close = () => setInfoMenuPos(null);
+    if (!infoMenuPos && !weatherMenuPos) return;
+    const close = () => {
+      setInfoMenuPos(null);
+      setWeatherMenuPos(null);
+    };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") close();
     };
@@ -178,7 +191,7 @@ export const IdeaRiver: React.FC<IdeaRiverProps> = ({
       window.removeEventListener("click", close);
       window.removeEventListener("keydown", onKey);
     };
-  }, [infoMenuPos]);
+  }, [infoMenuPos, weatherMenuPos]);
 
   const toggleInfoPref = useCallback((key: keyof InfoDisplayPrefs) => {
     setInfoPrefs((prev) => {
@@ -201,12 +214,39 @@ export const IdeaRiver: React.FC<IdeaRiverProps> = ({
 
   useEffect(() => {
     let active = true;
-    fetchCurrentWeather().then((w) => {
-      if (active && w) setLiveWeather(w);
-    });
+    const loadWeather = (force = false) => {
+      fetchCurrentWeather(force).then((w) => {
+        if (active && w) setLiveWeather(w);
+      });
+    };
+    loadWeather(false);
+    // Keep live weather up to date every 30 minutes
+    const timer = window.setInterval(() => loadWeather(true), 30 * 60 * 1000);
     return () => {
       active = false;
+      window.clearInterval(timer);
     };
+  }, []);
+
+  const handleRefreshLiveWeather = useCallback(() => {
+    setWeatherRefreshing(true);
+    fetchCurrentWeather(true)
+      .then((w) => {
+        if (w) setLiveWeather(w);
+      })
+      .finally(() => {
+        setWeatherRefreshing(false);
+      });
+  }, []);
+
+  const openWeatherPicker = useCallback((el: HTMLElement) => {
+    const rect = el.getBoundingClientRect();
+    const menuW = 216;
+    setInfoMenuPos(null);
+    setWeatherMenuPos({
+      left: Math.max(8, Math.min(rect.left, window.innerWidth - menuW - 12)),
+      bottom: window.innerHeight - rect.top + 8,
+    });
   }, []);
 
   const toggleRiverAtmosphere = () => {
@@ -1187,32 +1227,45 @@ export const IdeaRiver: React.FC<IdeaRiverProps> = ({
           <span className="truncate text-[12.5px] font-medium tracking-[-0.01em] text-foreground">
             {t("river.title")}
           </span>
-          {((infoPrefs.weather && riverAtmosphere && liveWeather) ||
+          {((infoPrefs.weather && riverAtmosphere && activeWeather) ||
             infoPrefs.date ||
             (infoPrefs.lunar && Boolean(todayInfo.lunarLabel)) ||
             (infoPrefs.festival && Boolean(todayInfo.festivalLabel))) && (
             <span
               className="hidden sm:inline-flex items-center gap-1.5 rounded border border-border/70 bg-muted/60 px-2 py-0.5 text-[11px] text-muted-foreground"
-              title="右键自定义显示项（天气 / 日期 / 农历 / 节日）"
+              title="左键天气可预览/刷新实时背景天气 · 右键自定义显示项"
             >
-              {infoPrefs.weather && riverAtmosphere && liveWeather && (
-                <span className="inline-flex items-center gap-1">
+              {infoPrefs.weather && riverAtmosphere && activeWeather && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    openWeatherPicker(e.currentTarget);
+                  }}
+                  className="inline-flex items-center gap-1 rounded px-0.5 transition-colors hover:text-foreground"
+                  title={
+                    weatherPreview
+                      ? `预览天气：${weatherPreview.label}（点击切换或恢复实时天气）`
+                      : "实时天气背景（点击刷新或预览其他天气）"
+                  }
+                >
                   {renderWeatherIcon(
-                    liveWeather.kind,
+                    activeWeather.kind,
                     new Date().getHours() >= 20 || new Date().getHours() <= 4,
                     "h-3 w-3 text-primary"
                   )}
                   <span>
-                    {liveWeather.label}
-                    {typeof liveWeather.tempC === "number"
-                      ? ` ${liveWeather.tempC}°C`
+                    {activeWeather.label}
+                    {!weatherPreview && typeof activeWeather.tempC === "number"
+                      ? ` ${activeWeather.tempC}°C`
                       : ""}
+                    {weatherPreview ? " · 预览" : ""}
                   </span>
-                </span>
+                </button>
               )}
               {infoPrefs.date && (
                 <>
-                  {infoPrefs.weather && riverAtmosphere && liveWeather && (
+                  {infoPrefs.weather && riverAtmosphere && activeWeather && (
                     <span className="opacity-35">·</span>
                   )}
                   <span>{todayInfo.dateLabel}</span>
@@ -1220,14 +1273,14 @@ export const IdeaRiver: React.FC<IdeaRiverProps> = ({
               )}
               {infoPrefs.lunar && todayInfo.lunarLabel && (
                 <>
-                  {((infoPrefs.weather && riverAtmosphere && liveWeather) ||
+                  {((infoPrefs.weather && riverAtmosphere && activeWeather) ||
                     infoPrefs.date) && <span className="opacity-35">·</span>}
                   <span>{todayInfo.lunarLabel}</span>
                 </>
               )}
               {infoPrefs.festival && todayInfo.festivalLabel && (
                 <>
-                  {((infoPrefs.weather && riverAtmosphere && liveWeather) ||
+                  {((infoPrefs.weather && riverAtmosphere && activeWeather) ||
                     infoPrefs.date ||
                     (infoPrefs.lunar && Boolean(todayInfo.lunarLabel))) && (
                     <span className="opacity-35">·</span>
@@ -1280,12 +1333,115 @@ export const IdeaRiver: React.FC<IdeaRiverProps> = ({
           </div>
         )}
 
+        {/* Weather Background Live / Preview Popover */}
+        {weatherMenuPos && (
+          <div
+            style={{ left: weatherMenuPos.left, bottom: weatherMenuPos.bottom }}
+            onClick={(e) => e.stopPropagation()}
+            className="fixed z-50 w-56 rounded-lg border border-border bg-popover p-2 text-popover-foreground shadow-popover-soft"
+          >
+            <div className="mb-1.5 flex items-center justify-between gap-2 px-1">
+              <span className="text-[11px] font-medium text-foreground">
+                灵感区天气背景
+              </span>
+              <button
+                type="button"
+                onClick={handleRefreshLiveWeather}
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                title="立即刷新本地实时天气"
+              >
+                <RefreshCw
+                  className={`h-3 w-3 ${weatherRefreshing ? "animate-spin" : ""}`}
+                />
+                <span>刷新</span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setWeatherPreview(null);
+                if (!riverAtmosphere) toggleRiverAtmosphere();
+                setWeatherMenuPos(null);
+              }}
+              className={`mb-1.5 flex w-full items-center justify-between rounded-md border px-2 py-1.5 text-left text-xs transition-colors ${
+                !weatherPreview
+                  ? "border-primary/45 bg-primary/12 text-primary font-medium"
+                  : "border-transparent bg-muted/50 text-popover-foreground hover:bg-accent"
+              }`}
+            >
+              <span className="flex items-center gap-1.5">
+                {renderWeatherIcon(
+                  liveWeather?.kind,
+                  new Date().getHours() >= 20 || new Date().getHours() <= 4,
+                  "h-3.5 w-3.5"
+                )}
+                <span>跟随实时天气</span>
+              </span>
+              <span className="font-mono text-[10.5px] opacity-80">
+                {liveWeather
+                  ? `${liveWeather.label}${
+                      typeof liveWeather.tempC === "number"
+                        ? ` ${liveWeather.tempC}°C`
+                        : ""
+                    }`
+                  : "获取中"}
+              </span>
+            </button>
+
+            <div className="mb-1 px-1 text-[10px] text-muted-foreground">
+              预览氛围效果
+            </div>
+            <div className="grid grid-cols-4 gap-1">
+              {(
+                [
+                  { kind: "clear", label: "晴" },
+                  { kind: "cloudy", label: "多云" },
+                  { kind: "rain", label: "小雨" },
+                  { kind: "rain", label: "大雨" },
+                  { kind: "storm", label: "雷雨" },
+                  { kind: "snow", label: "小雪" },
+                  { kind: "fog", label: "薄雾" },
+                ] as IdeaWeather[]
+              ).map((preset) => {
+                const active =
+                  weatherPreview?.kind === preset.kind &&
+                  weatherPreview?.label === preset.label;
+                return (
+                  <button
+                    key={`${preset.kind}-${preset.label}`}
+                    type="button"
+                    onClick={() => {
+                      setWeatherPreview(preset);
+                      if (!riverAtmosphere) toggleRiverAtmosphere();
+                      setWeatherMenuPos(null);
+                    }}
+                    className={`flex flex-col items-center justify-center gap-0.5 rounded-md border py-1.5 text-[10.5px] transition-colors ${
+                      active
+                        ? "border-primary/50 bg-primary/15 text-primary font-medium"
+                        : "border-border/50 bg-muted/40 text-muted-foreground hover:bg-accent hover:text-foreground"
+                    }`}
+                  >
+                    {renderWeatherIcon(preset.kind, false, "h-3 w-3")}
+                    <span>{preset.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         <div className="flex items-center gap-1 shrink-0">
           {!collapsed && (
             <>
               <button
                 type="button"
                 onClick={toggleRiverAtmosphere}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  openWeatherPicker(e.currentTarget);
+                }}
                 className={`rounded-md p-1.5 transition-colors ${
                   riverAtmosphere
                     ? "bg-primary/15 text-primary"
@@ -1293,8 +1449,8 @@ export const IdeaRiver: React.FC<IdeaRiverProps> = ({
                 }`}
                 title={
                   riverAtmosphere
-                    ? "已开启 24 小时与天气氛围主题（点击关闭）"
-                    : "开启 24 小时与天气氛围主题"
+                    ? "已开启实时天气与 24 小时氛围（左键开关 · 右键预览/刷新天气）"
+                    : "开启实时天气与 24 小时氛围（右键预览天气）"
                 }
               >
                 <CloudSun className="h-3.5 w-3.5" />
@@ -1403,8 +1559,16 @@ export const IdeaRiver: React.FC<IdeaRiverProps> = ({
           onWheel={handleRiverWheel}
           className="relative flex flex-1 flex-col justify-center gap-2.5 overflow-hidden px-4 pb-3 pt-1"
         >
+          {/* Subtle Real-Time Weather Background Canvas (with card bounce/splash collisions) */}
+          <RiverWeatherCanvas
+            containerRef={containerRef}
+            weather={activeWeather}
+            theme={currentTheme}
+            enabled={riverAtmosphere}
+          />
+
           {workspace.ideas.length === 0 && !inlineComposer ? (
-            <div className="flex w-full items-center justify-center text-xs text-zinc-500">
+            <div className="relative z-10 flex w-full items-center justify-center text-xs text-zinc-500">
               {t("river.emptyRiver")}
             </div>
           ) : (
@@ -1415,7 +1579,7 @@ export const IdeaRiver: React.FC<IdeaRiverProps> = ({
                 items={laneItems}
                 riverAtmosphere={riverAtmosphere}
                 currentTheme={currentTheme}
-                liveWeather={liveWeather}
+                liveWeather={activeWeather}
                 registerTrack={registerTrack}
                 registerGroup={registerGroup}
                 onDragStart={handleDragStartIdea}
@@ -1494,6 +1658,7 @@ export const IdeaRiver: React.FC<IdeaRiverProps> = ({
       {/* Paginated List View with Mouse Wheel Quick Flip */}
       {!collapsed && viewMode === "list" && (
         <div
+          ref={listContainerRef}
           onMouseEnter={() => setHoveredRiver(true)}
           onMouseLeave={() => {
             setHoveredRiver(false);
@@ -1512,15 +1677,21 @@ export const IdeaRiver: React.FC<IdeaRiverProps> = ({
             openRiverMenu(e, { kind: "area" });
           }}
           onWheel={handleListWheel}
-          className="flex flex-1 flex-col justify-between overflow-hidden px-6 pb-2.5 pt-1"
+          className="relative flex flex-1 flex-col justify-between overflow-hidden px-6 pb-2.5 pt-1"
         >
+          <RiverWeatherCanvas
+            containerRef={listContainerRef}
+            weather={activeWeather}
+            theme={currentTheme}
+            enabled={riverAtmosphere}
+          />
           {workspace.ideas.length === 0 ? (
-            <div className="flex flex-1 items-center justify-center text-xs text-zinc-500">
+            <div className="relative z-10 flex flex-1 items-center justify-center text-xs text-zinc-500">
               暂无灵感记录，点击「记灵感」或悬停此处按 Ctrl+V 添加
             </div>
           ) : (
             <>
-              <div className="space-y-1.5 overflow-hidden">
+              <div className="relative z-10 space-y-1.5 overflow-hidden">
                 {paginatedIdeas.map((idea) => (
                   <IdeaListRow
                     key={idea.id}

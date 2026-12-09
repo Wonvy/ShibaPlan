@@ -186,9 +186,13 @@ function saveWeatherCache(data: IdeaWeather): void {
   }
 }
 
-export async function fetchCurrentWeather(): Promise<IdeaWeather | null> {
-  const existing = getCachedWeatherSync();
-  if (existing) return existing;
+export async function fetchCurrentWeather(
+  force = false
+): Promise<IdeaWeather | null> {
+  if (!force) {
+    const existing = getCachedWeatherSync();
+    if (existing) return existing;
+  }
   if (inflightWeather) return inflightWeather;
 
   inflightWeather = (async () => {

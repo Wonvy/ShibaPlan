@@ -42,7 +42,7 @@ export const IdeaLane = React.memo(function IdeaLane({
   );
 
   return (
-    <div className="flex h-14 items-center overflow-hidden py-1">
+    <div className="relative z-10 flex h-14 items-center overflow-x-clip overflow-y-visible py-1">
       <div ref={trackRef} className="flex items-center will-change-transform">
         <div ref={groupRef} className="flex shrink-0 items-center gap-3 pr-3">
           {items.map(({ idea, key }) => (

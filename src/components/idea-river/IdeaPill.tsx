@@ -47,6 +47,13 @@ export const IdeaPill = React.memo(function IdeaPill({
         ? "#faf6ee"
         : "#ffffff";
 
+  const shadowCls =
+    currentTheme === "dark"
+      ? "shadow-[0_2px_6px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.06)] hover:shadow-[0_4px_12px_rgba(0,0,0,0.38),inset_0_1px_0_rgba(255,255,255,0.1)]"
+      : currentTheme === "paper"
+        ? "shadow-[0_1px_3px_rgba(78,58,38,0.09),0_0.5px_1px_rgba(78,58,38,0.05),inset_0_1px_0_rgba(255,255,255,0.62)] hover:shadow-[0_3px_8px_rgba(78,58,38,0.13),inset_0_1px_0_rgba(255,255,255,0.75)]"
+        : "shadow-[0_1px_3px_rgba(15,23,42,0.06),0_0.5px_1px_rgba(15,23,42,0.04),inset_0_1px_0_rgba(255,255,255,0.72)] hover:shadow-[0_3px_9px_rgba(15,23,42,0.10),inset_0_1px_0_rgba(255,255,255,0.85)]";
+
   return (
     <div
       data-idea-pill="true"
@@ -62,8 +69,8 @@ export const IdeaPill = React.memo(function IdeaPill({
       onMouseLeave={onLeave}
       onClick={() => onSelect(idea.id)}
       onContextMenu={(e) => onContextMenu(e, idea.id)}
-      className={`idea-speech-bubble group relative flex h-11 shrink-0 cursor-grab active:cursor-grabbing items-center gap-2.5 px-3.5 shadow-[0_2px_10px_rgba(0,0,0,0.24)] transition-all duration-200 hover:-translate-y-[1px] hover:shadow-[0_6px_18px_rgba(0,0,0,0.38)] ${
-        atmo ? "" : "bg-[#1a1a1f] hover:bg-[#24242c]"
+      className={`idea-speech-bubble group relative flex h-11 shrink-0 cursor-grab active:cursor-grabbing items-center gap-2.5 px-3.5 transition-all duration-200 hover:-translate-y-[1px] ${shadowCls} ${
+        atmo ? "" : "bg-card hover:bg-surface-elevated"
       }`}
     >
       {/* Speech-bubble curved corner tail */}
@@ -93,7 +100,7 @@ export const IdeaPill = React.memo(function IdeaPill({
       <div className="relative z-10 min-w-0 flex-1">
         <p
           style={atmo ? { color: atmo.textColor } : undefined}
-          className={`truncate text-[13px] ${atmo ? "" : "text-zinc-200"}`}
+          className={`truncate text-[13px] ${atmo ? "" : "text-foreground"}`}
         >
           {idea.content}
         </p>
@@ -122,7 +129,7 @@ export const IdeaPill = React.memo(function IdeaPill({
             : undefined
         }
         className={`relative z-10 shrink-0 rounded-md px-1.5 py-0.5 text-xs ${
-          atmo ? "" : "bg-white/[0.05] text-zinc-400"
+          atmo ? "" : "bg-muted text-muted-foreground"
         }`}
       >
         {idea.tag || "灵感"}
